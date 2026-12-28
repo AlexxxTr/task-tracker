@@ -1,0 +1,9 @@
+Package {
+    name: "task_tracker"
+    version: "0.1.0"
+    entry: "task_tracker.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, 
+        Dep { name: "api", source: .Path { path: "./pkg/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

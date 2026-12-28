@@ -1,0 +1,68 @@
+namespace api
+
+pub struct Config {
+    port: u16,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Column {
+    id: str,
+    name: str,
+    position: u16, // Position that it goes from lrt, 0 meaning all the way left
+}
+
+@derive(std.Json)
+priv struct Column.Draft {
+    name: str,
+}
+
+priv struct Item {
+    id: str,
+    summary: str,
+    description: str,
+    column: Column,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(http.Api)
+service TrackerApi {
+    @http.get(path: "/columns")
+    fn listColumns() -> Vec<Column>
+
+    @http.post(path: "/columns/add", status: 201)
+    @http.body(column)
+    fn addColumn(column: Column.Draft) -> Column
+}
+
+layer TrackerApi.Memory: TrackerApi {
+    let columns: std.sync.Shared<std.sync.Mutex<Vec<Column>>> = std.sync.Shared.new_mutex<Vec<Column>>([])
+    let items: std.sync.Shared<std.sync.Mutex<Vec<Item>>> = std.sync.Shared.new_mutex<Vec<Item>>([])
+
+    fn listColumns() -> Vec<Column> {
+        std.sync.Shared.with_mutex(columns, { cls => cls.clone() }) 
+    }
+
+    fn addColumn(column: Column.Draft) -> Column {
+        std.sync.Shared.with_mutex(columns, { mut cls => 
+            // A new column, by default, goes all the way right. Starts left if nothing is present yet
+            let new = Column { id: "${cls.len() + 1}", name: column.name.clone(), position: cls.len().to_u16() };
+            cls.push(new.clone())
+            new
+        })
+    }
+}
+
+pub fn serve(config: Config) needs { std.sys.Net, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { TrackerApi.Memory, TrackerApi.Http.App } {
+        let listener = http.listen(config.port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+
+        std.sys.Stdio.eprintln("Opened listener on port: ${config.port}")
+
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}
