@@ -18,7 +18,7 @@ fn setup_sketch_board() -> core.Board {
 }
 
 fn setup_task(id: u64, column: str) -> core.Task {
-    core.Task { id, summary: "Task", description: "", column: column.clone(), version: 1, created_at: "", updated_at: "" }
+    core.Task { id, summary: "Task", description: "", column: column.clone(), version: 1, created_at: "", updated_at: "", due_date: .None }
 }
 
 fn setup_screen() -> SetupScreen { SetupScreen.new(setup_sketch_board(), []) }

@@ -18,7 +18,7 @@ priv fn make_file(path: str) needs { std.sys.Fs } {
     if (try std.sys.Fs.open(path, .CreateNew)) is .Ok(file) { std.sys.close_quiet(move file) }
 }
 
-/// Creates and marks what is missing, all at once.
+/// Creates, upgrades and marks what is needed, all at once.
 priv fn create_tables(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
     let db = begin_write(path)?
     defer bsqlite.Database.close(move db)
@@ -26,6 +26,9 @@ priv fn create_tables(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
     let version = tracker_version(mut db)?
     let _ = change(mut db, BOARD_TABLE, [])?
     let _ = change(mut db, TASKS_TABLE, [])?
+    if column_names(query(mut db, "PRAGMA table_info(tasks)", [])?) == TASKS_COLUMNS_1 {
+        let _ = change(mut db, "ALTER TABLE tasks ADD COLUMN due_date TEXT", [])?
+    }
     let board = core.default_board()
     let _ = change(mut db, "INSERT OR IGNORE INTO board (id, version, columns) VALUES (1, ?, ?)", [
         int(board.version), json(board.columns),
@@ -51,12 +54,12 @@ priv fn is_missing_or_empty(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// The version of a tracker's file: 0 for a new one or one from before files were marked. Fails for
-/// any other file.
+/// The version of a tracker's file: 0 for a new one or one from before files were marked, 1 for one
+/// from before tasks had due dates. Fails for any other file.
 priv fn tracker_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { api.Error } {
     let found = query(mut db, "PRAGMA user_version", [])?
     let version = if found.cell(0, 0) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 }
-    let is_known = version == 0 || version == FILE_VERSION
+    let is_known = version >= 0 && version <= FILE_VERSION
     let is_empty = query(mut db, "SELECT name FROM sqlite_schema LIMIT 1", [])?.is_empty()
     if is_empty && is_known { return version }
 
@@ -65,7 +68,8 @@ priv fn tracker_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fa
     if !is_known && !board.is_empty() && !tasks.is_empty() {
         fail api.Error.Unavailable { reason: "The file was made by a newer version of the tracker" }
     }
-    if board != BOARD_COLUMNS || tasks != TASKS_COLUMNS {
+    let expected = if version == FILE_VERSION { TASKS_COLUMNS } else { TASKS_COLUMNS_1 }
+    if board != BOARD_COLUMNS || tasks != expected {
         fail api.Error.Unavailable { reason: "The file is a database of another program" }
     }
     version
@@ -100,12 +104,13 @@ priv fn folder_problem(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv const FILE_VERSION: i64 = 1 // raise it when the tables change, so that older trackers refuse the file
+priv const FILE_VERSION: i64 = 2 // raise it when the tables change, so that older trackers refuse the file
 priv const BOARD_COLUMNS: str = "id version columns"
-priv const TASKS_COLUMNS: str = "id summary description column_id version created_at updated_at"
+priv const TASKS_COLUMNS: str = "id summary description column_id version created_at updated_at due_date"
+priv const TASKS_COLUMNS_1: str = "id summary description column_id version created_at updated_at" // up to version 1
 
 // One row. The columns are JSON because they are always read and replaced together.
 priv const BOARD_TABLE: str = "CREATE TABLE IF NOT EXISTS board (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, columns TEXT NOT NULL)"
 
 // AUTOINCREMENT keeps the ids of deleted tasks from being reused.
-priv const TASKS_TABLE: str = "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, summary TEXT NOT NULL, description TEXT NOT NULL, column_id TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+priv const TASKS_TABLE: str = "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, summary TEXT NOT NULL, description TEXT NOT NULL, column_id TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, due_date TEXT)"

@@ -1,0 +1,58 @@
+namespace board
+
+/// What a key did to a line being typed.
+@derive(Copy, Eq)
+priv enum CommandKey { Typed, Cancelled, Entered }
+
+/// What a line typed after `:` asks for.
+priv enum Command {
+    Nothing,
+    Setup,
+    Quit,
+    ChangeDue { change: core.DueChange },
+    Wrong { reason: str },
+}
+
+priv fn command_key(mut text: str, ev: terminal.Event) -> CommandKey {
+    if board_key_is(ev, terminal.KEY_ESCAPE) { return .Cancelled }
+    if board_key_is(ev, terminal.KEY_ENTER) { return .Entered }
+    if board_key_is(ev, terminal.KEY_BACKSPACE) {
+        if text.is_empty() { return .Cancelled }
+        text = text[0..text.len() - 1].clone()
+        return .Typed
+    }
+    // Only printable ASCII: every command is ASCII, and Backspace may then drop one byte.
+    if ev is .Key { code, mods, .. } {
+        let other_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)
+        if other_mods == 0 && code >= ' ' && code <= '~' { text.push(std.text.from_scalar(code)) }
+    }
+    .Typed
+}
+
+priv fn parse_command(text: str) -> Command {
+    let line = text.trim()
+    let words: Vec<str> = []
+    for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if words.is_empty() { return .Nothing }
+    if line == "board" { return .Setup }
+    if line == "q" { return .Quit }
+    if words.len() >= 2 && words[1] == "due_date" {
+        if words[0] == "remove" && words.len() == 2 { return .ChangeDue(.Remove) }
+        if words[0] == "set" {
+            let value = if words.len() == 3 { words[2].clone() } else { "" }
+            return match move (try core.parse_due_change(value)) {
+                .Ok(change) => .ChangeDue(change),
+                .Err(e) => .Wrong(e.reason.clone()),
+            }
+        }
+    }
+    .Wrong("Unknown command: $line")
+}
+
+/// The change that one of the keys for due dates makes.
+priv fn due_key_change(ev: terminal.Event) -> Option<core.DueChange> {
+    if board_key_is(ev, '+') { return .Some(.Days(1)) }
+    if board_key_is(ev, '-') { return .Some(.Days(-1)) }
+    if board_key_is(ev, 'D') { return .Some(.Remove) }
+    .None
+}

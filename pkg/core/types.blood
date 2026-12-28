@@ -28,6 +28,7 @@ pub struct Task {
     version: u64,
     created_at: str,
     updated_at: str,
+    due_date: Option<str>, // like 2027-01-15
 }
 
 @derive(std.Json, Eq, Show)
@@ -41,6 +42,11 @@ pub struct TaskEdit {
     version: u64, // the task version the edit started from
     summary: str,
     description: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DueDate {
+    due_date: str,
 }
 
 @derive(std.Json, Eq, Show)

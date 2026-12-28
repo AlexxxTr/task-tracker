@@ -1,10 +1,13 @@
 namespace board
 
 @derive(Copy, Eq, Show)
-pub enum TaskAction { None, Redraw, Back, Edit { id: u64 } }
+pub enum TaskAction { None, Redraw, Back, Edit { id: u64 }, ChangeDue { id: u64, change: core.DueChange } }
 
 pub struct TaskScreen {
     task: core.Task,
+    due: DueNote, // shown under the summary
+    priv command: Option<str>, // the line being typed after `:`
+    priv opened_by: u32, // the key that opened that line, until the next press
     priv offset: u32, // lines scrolled off the top
     priv max_offset: u32, // as of the last draw, which knows the wrapped height
     priv pending_g: bool,
@@ -12,18 +15,41 @@ pub struct TaskScreen {
 }
 
 pub fn TaskScreen.new(task: core.Task) -> TaskScreen {
-    TaskScreen { task: task.clone(), offset: 0, max_offset: 0, pending_g: false, message: "" }
+    TaskScreen { task: task.clone(), due: DueNote {}, command: .None, opened_by: 0, offset: 0, max_offset: 0, pending_g: false, message: "" }
 }
 
-/// Shows `text` instead of the key hints until the next key.
+/// Shows `text` instead of the key hints until the next key; a line being typed goes first.
 pub fn TaskScreen.set_message(mut s: TaskScreen, text: str) { s.message = text.clone() }
 
 pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
-    if !board_is_press(ev) || (board_is_repeat(ev) && !board_is_any_key(ev, "jkG")) { return .None }
+    let .Key { code, .. } = ev else { return .None }
+    if !board_is_press(ev) { return .None }
+    if board_is_repeat(ev) {
+        let repeats = if s.command is .Some(_) { code != s.opened_by && !board_ends_typing(ev) } else { board_is_any_key(ev, "jkG") }
+        if !repeats { return .None }
+    } else {
+        s.opened_by = 0
+    }
+    if std.mem.replace(mut s.command, .None) is .Some(text) { return task_on_command_key(mut s, text.clone(), ev) }
     let had_message = !s.message.is_empty()
     s.message = ""
     let action = task_on_press(mut s, ev)
     if had_message && action == .None { .Redraw } else { action }
+}
+
+priv fn task_on_command_key(mut s: TaskScreen, move text: str, ev: terminal.Event) -> TaskAction {
+    match command_key(mut text, ev) {
+        .Typed => { s.command = .Some(text) },
+        .Cancelled => {},
+        .Entered => match parse_command(text) {
+            .Nothing => {},
+            .Setup => { s.message = ":board works on the board; press q first" },
+            .Quit => return .Back,
+            .Wrong(reason) => { s.message = reason.clone() },
+            .ChangeDue(change) => return .ChangeDue { id: s.task.id, change },
+        },
+    }
+    .Redraw
 }
 
 priv fn task_on_press(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
@@ -38,6 +64,8 @@ priv fn task_on_press(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     if board_key_is(ev, 'k') { s.offset = s.offset.saturating_sub(1); return .Redraw }
     if board_key_is(ev, 'G') { s.offset = s.max_offset; return .Redraw }
     if board_key_is(ev, 'e') { return .Edit(s.task.id) }
+    if board_key_is(ev, ':') { s.command = .Some(""); s.opened_by = ':'; return .Redraw }
+    if due_key_change(ev) is .Some(change) { return .ChangeDue { id: s.task.id, change } }
     if board_key_is(ev, 'q') || board_key_is(ev, terminal.KEY_ESCAPE) { return .Back }
     .None
 }
@@ -48,7 +76,7 @@ pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.Vie
     if width == 0 || height == 0 { return }
     let theme = v.theme()
     let indent = board_indent(width)
-    let notice = board_line(s.message)
+    let notice = if s.command is .Some(_) { "" } else { board_line(s.message) }
     let footer_height = board_notice_height(notice, width, height, v.width_method)
     let screen = v.open_col(width: .Fixed(width), height: .Fixed(height))
     defer v.end(move screen)
@@ -57,8 +85,10 @@ pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.Vie
     if footer_height == 0 { return }
     let footer_width = width - indent
     v.row(width: .Fixed(width), height: .Fixed(footer_height), padding: .{ left: indent.to_u8() }) { mut v =>
-        if notice.is_empty() {
-            board_draw_text("j/k scroll  e edit  q back", footer_width, .{ foreground: theme.faint.foreground }, mut v)
+        if s.command is .Some(text) {
+            board_draw_text(":$text█", footer_width, .{ cut: .Left }, mut v)
+        } else if notice.is_empty() {
+            board_draw_text("j/k scroll  e edit  +/- D due  q back", footer_width, .{ foreground: theme.faint.foreground }, mut v)
         } else {
             board_draw_notice(notice, footer_width, footer_height, mut v)
         }
@@ -75,6 +105,7 @@ priv fn task_draw_text<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: t
         let text = v.open_col(width: .Fill)
         defer v.end(move text)
         v.text(board_line(s.task.summary), bold: true, wrap: true, foreground: theme.title.foreground)
+        if !s.due.text.is_empty() { v.text(s.due.text, wrap: true, foreground: s.due.color ?? theme.quiet.foreground) }
         v.spacer(.Fill, .Fixed(1))
         body(mut v)
     }

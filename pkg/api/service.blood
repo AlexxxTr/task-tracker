@@ -41,6 +41,13 @@ pub service TrackerApi {
     @http.body(target)
     fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { Error }
 
+    @http.put(path: "/tasks/{id}/due_date")
+    @http.body(due)
+    fn set_due_date(id: u64, due: core.DueDate) -> core.Task fails { Error }
+
+    @http.delete(path: "/tasks/{id}/due_date")
+    fn remove_due_date(id: u64) -> core.Task fails { Error }
+
     @http.delete(path: "/tasks/{id}")
     fn delete_task(id: u64) fails { Error }
 

@@ -2,6 +2,9 @@ namespace board
 
 /// Narrowest column, with the line after it, that still shows a few words on a card.
 priv const BOARD_MIN_COLUMN_WIDTH: u16 = 20
+/// The narrowest line that has room for a due date, and the cells for the date with a gap after it.
+priv const BOARD_MIN_DATED_WIDTH: u16 = 18
+priv const BOARD_DATE_WIDTH: u16 = 7
 priv const BOARD_KEY_HINTS: str = "h/l j/k H/L o e Enter"
 
 @derive(Eq, Show)
@@ -15,12 +18,13 @@ pub enum BoardAction {
     EditTask { id: u64 },
     MoveTask { id: u64, column: str },
     DeleteTask { id: u64 },
+    ChangeDue { id: u64, change: core.DueChange },
     OpenSetup,
 }
 
 priv enum BoardPrompt {
     Closed,
-    Command { text: str },
+    Command { text: str, id: Option<u64> }, // the task that was selected when it opened
     Delete { id: u64 },
     Move { id: u64, side: BoardSide, targets: Vec<core.Column>, at: u64 },
 }
@@ -31,6 +35,7 @@ priv enum BoardSide { Left, Right }
 pub struct BoardScreen {
     priv board: core.Board,
     priv tasks: Vec<core.Task>,
+    today: std.time.Date, // for how close due dates are
     priv column: u64, // index of the selected column
     priv row: u64, // position of the selected task in that column
     priv prompt: BoardPrompt,
@@ -41,7 +46,7 @@ pub struct BoardScreen {
 
 pub fn BoardScreen.new(board: core.Board, tasks: Vec<core.Task>) -> BoardScreen {
     BoardScreen {
-        board: board.clone(), tasks: tasks.clone(), column: 0, row: 0,
+        board: board.clone(), tasks: tasks.clone(), today: std.time.Date { year: 1970, month: 1, day: 1 }, column: 0, row: 0,
         prompt: .Closed, message: "", pending: 0, opened_by: 0,
     }
 }
@@ -113,7 +118,7 @@ pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction
     if board_is_repeat(ev) {
         let repeats = match s.prompt {
             .Closed => board_is_any_key(ev, "hjklG"),
-            .Command(_) => code != s.opened_by && !board_ends_typing(ev),
+            .Command { .. } => code != s.opened_by && !board_ends_typing(ev),
             .Delete(_) => false,
             .Move { .. } => board_is_any_key(ev, "jk"),
         }
@@ -128,10 +133,10 @@ pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction
             let had_notice = !board_notice(s).is_empty()
             s.message = ""
             let action = board_on_plain_key(mut s, ev)
-            if s.prompt is .Command(_) { s.opened_by = code }
+            if s.prompt is .Command { .. } { s.opened_by = code }
             if had_notice && action == .None { .Redraw } else { action }
         },
-        .Command(text) => board_on_command_key(mut s, move text, ev),
+        .Command { text, id } => board_on_command_key(mut s, move text, id, ev),
         .Delete(id) => {
             if board_key_is(ev, 'y') { return .DeleteTask(id) }
             if board_key_is(ev, 'n') || board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
@@ -200,7 +205,7 @@ priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardActio
     if board_key_is(ev, 'o') { return .CreateTask }
     if board_key_is(ev, 'r') { return .Reload }
     if board_key_is(ev, 'q') { return .Quit }
-    if board_key_is(ev, ':') { s.prompt = .Command(""); return .Redraw }
+    if board_key_is(ev, ':') { s.prompt = .Command { text: "", id: selected }; return .Redraw }
 
     let .Some(id) = selected else { return .None }
     if board_key_is(ev, 'd') {
@@ -210,29 +215,32 @@ priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardActio
     if board_key_is(ev, 'H') { return board_start_move(mut s, id, .Left) }
     if board_key_is(ev, 'L') { return board_start_move(mut s, id, .Right) }
     if board_key_is(ev, 'e') { return .EditTask(id) }
+    if due_key_change(ev) is .Some(change) { return .ChangeDue { id, change } }
     if board_key_is(ev, terminal.KEY_ENTER) { return .OpenTask(id) }
     .None
 }
 
-priv fn board_on_command_key(mut s: BoardScreen, move text: str, ev: terminal.Event) -> BoardAction {
-    if board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
-    if board_key_is(ev, terminal.KEY_ENTER) {
-        let command = text.trim()
-        if command == "board" { return .OpenSetup }
-        if command == "q" { return .Quit }
-        if !command.is_empty() { s.message = "Unknown command: $command" }
-        return .Redraw
+/// `id` is the task that was selected when the command line opened.
+priv fn board_on_command_key(mut s: BoardScreen, move text: str, id: Option<u64>, ev: terminal.Event) -> BoardAction {
+    match command_key(mut text, ev) {
+        .Typed => { s.prompt = .Command { text, id } },
+        .Cancelled => {},
+        .Entered => match parse_command(text) {
+            .Nothing => {},
+            .Setup => return .OpenSetup,
+            .Quit => return .Quit,
+            .Wrong(reason) => { s.message = reason.clone() },
+            .ChangeDue(change) => {
+                if id is .None {
+                    s.message = "No task is selected"
+                } else if board_selected_id(s) != id {
+                    s.message = "Nothing changed: the task is no longer on the board"
+                } else if id is .Some(task) {
+                    return .ChangeDue { id: task, change }
+                }
+            },
+        },
     }
-    if board_key_is(ev, terminal.KEY_BACKSPACE) {
-        if !text.is_empty() { s.prompt = .Command(text[0..text.len() - 1].clone()) }
-        return .Redraw
-    }
-    // Only printable ASCII: every command is ASCII, and Backspace may then drop one byte.
-    if ev is .Key { code, mods, .. } {
-        let other_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)
-        if other_mods == 0 && code >= ' ' && code <= '~' { text.push(std.text.from_scalar(code)) }
-    }
-    s.prompt = .Command(move text)
     .Redraw
 }
 
@@ -344,6 +352,12 @@ priv fn board_selected_id(s: BoardScreen) -> Option<u64> {
 
 priv fn board_summary(s: BoardScreen, id: u64) -> str {
     if board_task_index(s, id) is .Some(i) { s.tasks[i].summary.clone() } else { "" }
+}
+
+/// Whether tasks in the column with this id are finished: it is the last one, and not the only one.
+priv fn board_is_finished(s: BoardScreen, column: str) -> bool {
+    let count = s.board.columns.len()
+    count > 1 && s.board.columns[count - 1].id == column
 }
 
 /// Untrusted text as one line without control codes.
@@ -479,9 +493,12 @@ priv fn board_draw_cards<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View
     let ink = v.theme().faint.foreground
     let is_selected = place.column == s.column
     let rows = place.height - 2
+    let look = CardLook {
+        text_width: (place.width - CARD_SIDES).to_u64(), method: v.width_method, today: s.today,
+        is_finished: board_is_finished(s, s.board.columns[place.column].id),
+    }
     let window = card_window(
-        s.tasks, board_column_tasks(s, place.column), if is_selected { s.row } else { 0 }, is_selected,
-        rows.to_u64(), place.width - CARD_SIDES, v.width_method,
+        s.tasks, board_column_tasks(s, place.column), if is_selected { s.row } else { 0 }, is_selected, rows.to_u64(), look,
     )
     v.col(width: .Fixed(place.width), height: .Fixed(place.height)) { mut v =>
         board_draw_name(s, place, mut v)
@@ -506,15 +523,28 @@ priv fn board_draw_list<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View<
         if has_header { board_draw_name(s, place, mut v) }
         v.col(width: .Fixed(place.width), height: .Fixed(rows.to_u16()), padding: .{ left: indent.to_u8() }) { mut v =>
             for row in first..std.num.min(first + rows, tasks.len()) {
-                let summary = board_line(s.tasks[tasks[row]].summary)
-                if is_selected {
-                    board_draw_choice(summary, row == s.row, text_width, mut v)
-                } else {
-                    board_draw_text(summary, board_before_gap(text_width), .{}, mut v)
+                let task = s.tasks[tasks[row]]
+                let has_date = task.due_date is .Some(_) && text_width >= BOARD_MIN_DATED_WIDTH
+                let summary_width = if has_date { text_width - BOARD_DATE_WIDTH } else { text_width }
+                v.row(width: .Fixed(text_width), height: .Fixed(1)) { mut v =>
+                    if is_selected {
+                        board_draw_choice(board_line(task.summary), row == s.row, summary_width, mut v)
+                    } else {
+                        v.row(width: .Fixed(summary_width), height: .Fixed(1)) { mut v => board_draw_text(board_line(task.summary), board_before_gap(summary_width), .{}, mut v) }
+                    }
+                    if has_date { board_draw_date(s, task, mut v) }
                 }
             }
         }
     }
+}
+
+/// The due date at the end of a task's line, with a gap after it.
+priv fn board_draw_date<Msg>(s: BoardScreen, task: core.Task, mut v: tui.View<Msg>) {
+    let .Some(date) = core.due_on(task) else { return }
+    let warning: Option<tui.Color> = if board_is_finished(s, task.column) { .None } else { due_color(due_days(task, s.today) ?? std.i64.MAX) }
+    let ink = warning ?? v.theme().quiet.foreground
+    board_draw_text(due_short(date), BOARD_DATE_WIDTH - 1, .{ foreground: ink, align: .End }, mut v)
 }
 
 priv fn board_draw_picker<Msg>(s: BoardScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
@@ -556,7 +586,7 @@ priv fn board_draw_footer<Msg>(s: BoardScreen, status: str, width: u16, height: 
     let text_width = width - indent
     v.row(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
         match s.prompt {
-            .Command(text) => board_draw_text(":$text█", text_width, .{ cut: .Left }, mut v),
+            .Command { text, .. } => board_draw_text(":$text█", text_width, .{ cut: .Left }, mut v),
             .Delete(id) => board_draw_question("Delete \"", board_summary(s, id), "\"? y/n", text_width, mut v),
             .Move { targets, at, .. } => board_draw_question("Move to ", targets[at].name, "? j/k Enter Esc", text_width, mut v),
             .Closed => {

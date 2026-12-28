@@ -73,7 +73,7 @@ priv fn serve_beside_board(listener: std.os.Fd, status: view std.sync.Mutex<str>
 priv fn run_board(api_status: str) -> u8
     needs {
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
-        std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
     } {
     let status = std.sync.Mutex.new(api_status.clone())
     defer { let _ = std.sync.Mutex.into_inner(move status) }
@@ -83,7 +83,7 @@ priv fn run_board(api_status: str) -> u8
 priv fn run_board_showing(api_status: view std.sync.Mutex<str>) -> u8
     needs {
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
-        std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
     } {
     let terminal_worked = board.run(api_status) { unsaved_files =>
         for path in unsaved_files {

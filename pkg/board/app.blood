@@ -43,6 +43,10 @@ fn App.on_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerA
             a.screen = .Task(view)
             match action {
                 .Edit(id) => app_start_edit(mut a, id),
+                .ChangeDue { id, change } => {
+                    app_change_due(mut a, id, change)
+                    .Redraw
+                },
                 .Redraw => .Redraw,
                 .None | .Back => .None,
             }
@@ -81,6 +85,9 @@ fn App.on_paste(mut a: App, pasted: [u8]) -> tui.Action {
 /// Changes the API status on the last line.
 fn App.set_status(mut a: App, status: str) { a.status = status.clone() }
 
+/// Changes the date that due dates are compared with.
+fn App.set_today(mut a: App, today: std.time.Date) { a.board.today = today }
+
 fn App.on_message(mut a: App, msg: AppMsg) -> tui.Action needs { api.TrackerApi } {
     match msg { .Changed => a.reload() }
     .Redraw
@@ -96,6 +103,7 @@ fn App.draw(mut a: App, mut v: tui.View<AppMsg>) needs { std.sys.Fs } {
             // One cell of indent, and one for the scrollbar.
             let text_width = width - std.num.min(width, 2)
             let source = view.task.description.clone()
+            view.due = due_note(view.task, a.board.today, board_is_finished(a.board, view.task.column))
             draw_task(mut view, width, height, mut v) { mut v => draw_markdown(source, text_width, mut v) }
             a.screen = .Task(view)
         },
@@ -245,12 +253,33 @@ priv fn app_on_board_key(mut a: App, ev: terminal.Event) -> tui.Action needs { a
             .Ok(_) => a.reload(),
             .Err(error) => app_refuse(mut a, error),
         },
+        .ChangeDue { id, change } => app_change_due(mut a, id, change),
         .OpenSetup => match move (try app_read()) {
             .Ok(data) => { a.screen = .Setup(SetupScreen.new(data.board, data.tasks)) },
             .Err(error) => app_refuse(mut a, error),
         },
     }
     .Redraw
+}
+
+/// Stores a changed due date. What was removed is named, because nothing else shows it any more.
+priv fn app_change_due(mut a: App, id: u64, change: core.DueChange) needs { api.TrackerApi } {
+    match move (try app_store_due(id, change, a.board.today)) {
+        .Ok(old) => if a.reload() && change == .Remove { app_tell(mut a, "Removed the due date $old") },
+        .Err(error) => app_refuse(mut a, error),
+    }
+}
+
+/// Gives the due date from before, or "".
+priv fn app_store_due(id: u64, change: core.DueChange, today: std.time.Date) -> str needs { api.TrackerApi } fails { api.Error } {
+    let old = api.TrackerApi.get_task(id)?.due_date
+    let next = try { core.changed_due(old, change, today)? } catch { core.Invalid { reason } => fail api.Error.Invalid { reason } }
+    let _ = if next is .Some(date) {
+        api.TrackerApi.set_due_date(id, core.DueDate { due_date: date.clone() })?
+    } else {
+        api.TrackerApi.remove_due_date(id)?
+    }
+    old ?? ""
 }
 
 /// Shows why something was refused, over the data that explains it.
@@ -366,18 +395,28 @@ fn AppSeen.is_new(mut s: AppSeen, move now: Result<AppData, api.Error>) -> bool 
 priv const APP_WATCH_EVERY_MS: i64 = 1000
 priv const APP_QUICK_EDIT_MS: i64 = 1000
 
-/// Checks the stored data and `status` once a second for changes until its scope is cancelled. It
+/// The date on this computer, or in UTC if its time zone can't be read.
+priv fn app_today() -> std.time.Date needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    match move (try std.time.local(now)) { .Ok(local) => local.date, .Err(_) => std.time.utc(now).date }
+}
+
+/// Checks the stored data, the date and `status` once a second for changes until its scope is cancelled. It
 /// sends no data: what it read may be older than a change made on screen meanwhile, so the terminal
 /// loop reads again.
 fn app_watch(status: view std.sync.Mutex<str>, inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
-    needs { api.TrackerApi, std.tasks.Tasks, terminal.TermWakeSys } {
+    needs { api.TrackerApi, std.tasks.Tasks, std.sys.Clock, terminal.TermWakeSys } {
     let seen = AppSeen.new()
     let old_status = ""
+    let old_today = app_today()
     while true {
         let new_status = app_current(status)
         let status_changed = new_status != old_status
         old_status = new_status
-        if seen.is_new(try app_read()) || status_changed {
+        let today = app_today()
+        let date_changed = today != old_today
+        old_today = today
+        if seen.is_new(try app_read()) || status_changed || date_changed {
             // A full inbox already holds a message that will be handled after this change.
             let _ = inbox.try_send(.Changed)
             let _ = waker.wake()
@@ -395,7 +434,7 @@ priv fn app_current(status: view std.sync.Mutex<str>) -> str { status.with { mut
 /// so that pressing it twice doesn't end the program before they are named.
 pub fn run(api_status: view std.sync.Mutex<str>, report: |Vec<str>| -> ()) -> bool
     needs {
-        api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        api.TrackerApi, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
     } {
     let wake = terminal.WakeChannel.open()
@@ -419,12 +458,18 @@ pub fn run(api_status: view std.sync.Mutex<str>, report: |Vec<str>| -> ()) -> bo
             let rt = tui.Runtime.new<AppMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
             let status = tui.run(
                 mut rt, mut app, config, wake, inbox,
-                { mut a, mut v => a.draw(mut v) },
+                { mut a, mut v =>
+                    a.set_today(app_today())
+                    a.draw(mut v)
+                },
                 { mut a, move msg =>
                     a.set_status(app_current(api_status))
                     a.on_message(msg)
                 },
-                { mut a, ev, rx => app_on_event(mut a, ev, rx) },
+                { mut a, ev, rx =>
+                    a.set_today(app_today())
+                    app_on_event(mut a, ev, rx)
+                },
             )
             if status != 0 { break false }
             let .Some(edit) = app.take_edit() else { break true }

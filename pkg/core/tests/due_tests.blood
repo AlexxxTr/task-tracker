@@ -1,0 +1,59 @@
+namespace core
+
+/// What `text` makes of `current` on 2026-12-28, or the reason why it is refused.
+fn due_after(current: str, text: str) -> str {
+    let old: Option<str> = if current.is_empty() { .None } else { .Some(current.clone()) }
+    let today = std.time.Date { year: 2026, month: 12, day: 28 }
+    try { changed_due(old, parse_due_change(text)?, today)? ?? "none" } catch { Invalid { reason } => reason }
+}
+
+const FORMS: str = "A due date looks like 2027-01-15, +1d, -2w or +1m"
+
+test "a date or a shift gives the new due date" {
+    let cases: Vec<(str, str, str)> = [
+        ("", "2027-01-15", "2027-01-15"),
+        ("2027-03-01", "2027-01-15", "2027-01-15"),
+        ("2027-03-01", "+1d", "2027-03-02"),
+        ("2027-03-01", "-1d", "2027-02-28"),
+        ("2027-03-01", "+2w", "2027-03-15"),
+        ("2027-03-01", "-1w", "2027-02-22"),
+        ("2027-03-01", "+1m", "2027-04-01"),
+        ("2027-03-01", " +10D ", "2027-03-11"),
+        ("2026-12-01", "+1d", "2026-12-02"),
+        ("", "+1d", "2026-12-29"),
+        ("", "-1d", "2026-12-27"),
+        ("", "+1m", "2027-01-28"),
+        ("2027-01-31", "+1m", "2027-02-28"),
+        ("2028-01-31", "+1m", "2028-02-29"),
+        ("2028-02-28", "+1d", "2028-02-29"),
+    ]
+    for (current, text, expected) in cases { std.test.assert_eq("$current $text", due_after(current, text), expected) }
+}
+
+test "anything else is refused with the forms that work" {
+    for text in ["", "1d", "+", "+d", "+1", "+1y", "+1.5d", "+-1d", "+1dd", "+1é", "+é", "2027-1-5", "2027-02-29", "2027-13-01", "tomorrow", "0000-01-01", "2027-01-15 x"] {
+        std.test.assert_eq(text, due_after("", text), FORMS)
+    }
+}
+
+test "a shift past the years 1 and 9999 is refused" {
+    let too_far = "The due date must be in the years 1 to 9999"
+    assert due_after("9999-12-31", "+1d") == too_far
+    assert due_after("0001-01-01", "-1d") == too_far
+    assert due_after("", "+99999m") == too_far
+    assert due_after("", "+99999999999999999999d") == too_far
+    assert due_after("", "-99999w") == "0110-06-23"
+}
+
+test "removing needs a due date" {
+    let today = std.time.parse_date("2026-12-28")?
+    assert changed_due(.Some("2027-01-15"), .Remove, today)? is .None
+    assert (try changed_due(.None, .Remove, today)) == .Err(Invalid { reason: "There is no due date" })
+}
+
+test "only a full date is valid as stored" {
+    validate_due_date("2027-01-15")?
+    for text in ["", "+1d", "2027-02-29", "2027-1-5", "0000-01-01", "2027-01-15T00:00:00Z"] {
+        std.test.assert_eq(text, (try validate_due_date(text)) is .Err(_), true)
+    }
+}

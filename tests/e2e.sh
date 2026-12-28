@@ -270,6 +270,37 @@ api POST "/tasks/$task/move" '{"column":"doing"}'
 answers 200
 sees "Doing (1)"
 
+step "a due date is set, moved and removed on the board and in the task view"
+types ":set due_date +1d"
+presses Enter
+sees "Due tomorrow"
+api GET "/tasks/$task"
+contains "\"due_date\":\"$(date -d tomorrow +%F)\""
+types -
+sees "Due today"
+presses Enter
+sees "Due $(date +%F) (today)"
+types ":set due_date 2031-01-31"
+presses Enter
+sees "Due 2031-01-31 (in "
+types ":set due_date +1m"
+presses Enter
+sees "Due 2031-02-28 (in "
+types q
+sees "28 Feb 2031"
+types ":remove due_date"
+presses Enter
+sees "Removed the due date 2031-02-28"
+api PUT "/tasks/$task/due_date" '{"due_date":"soon"}'
+answers 422
+api PUT "/tasks/$task/due_date" "{\"due_date\":\"$(date +%F)\"}"
+answers 200
+sees "Due today"
+types D
+sees "Removed the due date"
+api GET "/tasks/$task"
+contains '"due_date":null'
+
 step "setup adds a column with a pasted name"
 types ":board"
 presses Enter

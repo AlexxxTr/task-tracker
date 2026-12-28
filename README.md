@@ -71,9 +71,25 @@ On the board:
 | `e` | edit the task in your editor |
 | `Enter` | read the task; `j` `k` scroll, `e` edits, `q` goes back |
 | `dd` | delete the task, after a question |
+| `+` `-` | due one day later / earlier |
+| `D` | remove the due date |
 | `:board` then `Enter` | change the columns and the moves between them |
 | `r` | reload |
 | `q` or Ctrl-C | quit |
+
+### Due dates
+
+These commands and the keys above work on the selected task and while reading one:
+
+| Command | Action |
+|---|---|
+| `:set due_date 2027-01-15` | set that date |
+| `:set due_date +1d` | move it; `-1d`, `+2w` and `+1m` work too |
+| `:remove due_date` | remove it |
+
+A change counts from the due date, or from today if there is none. From three days before the date,
+the outline of the card goes from orange to red. Tasks in the last column count as finished and
+don't warn.
 
 ### Writing a task
 
@@ -124,8 +140,12 @@ The API speaks JSON on `http://127.0.0.1:8080`.
 | `PUT /tasks/{id}` | edit a task | `version`, `summary`, `description` |
 | `DELETE /tasks/{id}` | delete a task | |
 | `POST /tasks/{id}/move` | move a task | `column` |
+| `PUT /tasks/{id}/due_date` | set the due date | `due_date` |
+| `DELETE /tasks/{id}/due_date` | remove the due date | |
 | `GET /board` | read the columns and their moves | |
 | `PUT /board` | replace the columns and their moves | `version`, `columns` |
+
+A task's `due_date` is a date like `"2027-01-15"`, or `null`.
 
 Every body field is required. `version` is the one you last read; if the task or board has changed
 since, the edit is refused. `column` is a column's `id` from `GET /board`, not its name.
@@ -135,7 +155,8 @@ With `tracker` or `tracker serve` running, and no tasks yet:
 ```sh
 curl http://127.0.0.1:8080/tasks -d '{"summary": "Fix login", "description": ""}'
 curl http://127.0.0.1:8080/tasks/1/move -d '{"column": "doing"}'
-curl -X PUT http://127.0.0.1:8080/tasks/1 -d '{"version": 2, "summary": "Fix the login", "description": "On **phones**"}'
+curl -X PUT http://127.0.0.1:8080/tasks/1/due_date -d '{"due_date": "2027-01-15"}'
+curl -X PUT http://127.0.0.1:8080/tasks/1 -d '{"version": 3, "summary": "Fix the login", "description": "On **phones**"}'
 curl http://127.0.0.1:8080/tasks
 curl http://127.0.0.1:8080/board
 curl -X DELETE http://127.0.0.1:8080/tasks/1
@@ -159,6 +180,8 @@ those from 500 up have `unavailable`.
 
 ## Limits
 
+- **Older versions of the tracker can't open the task file** once this version has opened it: due
+  dates changed its tables. Tasks and columns are kept.
 - **An API crash closes the board too**, because `tracker` runs both in one program. Saved tasks are
   safe. To avoid it, run `tracker board` and `tracker serve` in two terminals.
 - **The API has no login.** It accepts requests from this computer only, but from every user and

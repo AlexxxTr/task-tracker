@@ -90,6 +90,10 @@ priv layer NotingRefusal(refusal: view std.sync.Mutex<Option<ErrorBody>>): Track
     fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { Error } {
         noted(refusal, try TrackerApi.move_task(id, target))?
     }
+    fn set_due_date(id: u64, due: core.DueDate) -> core.Task fails { Error } {
+        noted(refusal, try TrackerApi.set_due_date(id, due))?
+    }
+    fn remove_due_date(id: u64) -> core.Task fails { Error } { noted(refusal, try TrackerApi.remove_due_date(id))? }
     fn delete_task(id: u64) fails { Error } { noted(refusal, try TrackerApi.delete_task(id))? }
     fn get_board() -> core.Board fails { Error } { noted(refusal, try TrackerApi.get_board())? }
     fn replace_board(edit: core.BoardEdit) -> core.Board fails { Error } {

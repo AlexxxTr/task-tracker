@@ -8,20 +8,35 @@ priv const CARD_SOURCE_BYTES: u64 = 1000
 priv const CARD_SIDES: u16 = 6
 /// Narrowest column that shows cards.
 priv const CARD_MIN_COLUMN_WIDTH: u16 = 12
-/// The tallest card, with a line above and below it that counts the hidden tasks.
-priv const CARD_MIN_ROWS: u16 = 7
+/// The tallest card, due date included, with a line above and below it that counts the hidden tasks.
+priv const CARD_MIN_ROWS: u16 = 8
 
 /// A task as drawn on the board, cut to the width of its column.
 priv struct Card {
     summary: str,
     text: Vec<str>,
+    due: DueNote,
     is_selected: bool,
 }
 
-priv fn Card.height(c: Card) -> u64 { 3 + c.text.len() }
+/// What the cards of one column have in common.
+@derive(Copy)
+priv struct CardLook {
+    text_width: u64,
+    method: ui.tokens.WidthMethod,
+    today: std.time.Date,
+    is_finished: bool, // the column holds finished tasks, which don't warn
+}
 
-priv fn card_of(task: core.Task, is_selected: bool, text_width: u16, method: ui.tokens.WidthMethod) -> Card {
-    Card { summary: board_line(task.summary), text: card_text(task.description, text_width.to_u64(), method), is_selected }
+priv fn Card.height(c: Card) -> u64 { 3 + c.text.len() + (if c.due.text.is_empty() { 0u64 } else { 1 }) }
+
+priv fn card_of(task: core.Task, is_selected: bool, look: CardLook) -> Card {
+    Card {
+        summary: board_line(task.summary),
+        text: card_text(task.description, look.text_width, look.method),
+        due: due_card_note(task, look.today, look.is_finished, look.text_width),
+        is_selected,
+    }
 }
 
 /// The cards around the selected one that fit in a column.
@@ -34,18 +49,18 @@ priv struct CardWindow {
 
 /// Adds cards on both sides of `selected` in turn until neither fits. `tasks` are indices into
 /// `all`. Only the cards that are shown, and the next one on each side, are laid out.
-priv fn card_window(all: Vec<core.Task>, tasks: Vec<u64>, selected: u64, is_selected: bool, rows: u64, text_width: u16, method: ui.tokens.WidthMethod) -> CardWindow {
+priv fn card_window(all: Vec<core.Task>, tasks: Vec<u64>, selected: u64, is_selected: bool, rows: u64, look: CardLook) -> CardWindow {
     let window = CardWindow { above: [], below: [], hidden_above: 0, hidden_below: 0 }
     if tasks.is_empty() { return window }
     let first = selected
     let end = selected + 1
-    window.below.push(card_of(all[tasks[selected]], is_selected, text_width, method))
+    window.below.push(card_of(all[tasks[selected]], is_selected, look))
     let used = window.below[0].height()
     let more_above = first > 0
     let more_below = end < tasks.len()
     while more_above || more_below {
         if more_below {
-            let card = card_of(all[tasks[end]], false, text_width, method)
+            let card = card_of(all[tasks[end]], false, look)
             let height = used + card.height()
             more_below = height + card_arrow_rows(first, end + 1, tasks.len()) <= rows
             if more_below {
@@ -56,7 +71,7 @@ priv fn card_window(all: Vec<core.Task>, tasks: Vec<u64>, selected: u64, is_sele
             }
         }
         if more_above {
-            let card = card_of(all[tasks[first - 1]], false, text_width, method)
+            let card = card_of(all[tasks[first - 1]], false, look)
             let height = used + card.height()
             more_above = height + card_arrow_rows(first - 1, end, tasks.len()) <= rows
             if more_above {
@@ -95,10 +110,13 @@ priv fn card_draw<Msg>(card: Card, width: u16, mut v: tui.View<Msg>) {
     v.col(
         width: .Fixed(width), height: .Fixed(card.height().to_u16()), padding: .{ left: 1, right: 1 },
         border: if card.is_selected { .Thick } else { .Rounded },
-        border_color: if card.is_selected { theme.accent.foreground } else { theme.faint.foreground },
+        border_color: card.due.color ?? if card.is_selected { theme.title.foreground } else { theme.faint.foreground },
     ) { mut v =>
         board_draw_text(card.summary, text_width, .{ bold: true }, mut v)
         for line in card.text { board_draw_text(line, text_width, .{ foreground: theme.quiet.foreground }, mut v) }
+        if !card.due.text.is_empty() {
+            board_draw_text(card.due.text, text_width, .{ foreground: card.due.color ?? theme.quiet.foreground }, mut v)
+        }
     }
 }
 

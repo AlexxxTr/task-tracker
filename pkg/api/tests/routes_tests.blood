@@ -1,7 +1,7 @@
 namespace api
 
 priv const DRAFT: str = r#"{"summary":"Fix login","description":"Use *PKCE*"}"#
-priv const TASK: str = r#"{"id":1,"summary":"Fix login","description":"Use *PKCE*","column":"todo","version":1,"created_at":"2026-12-28T10:00:00Z","updated_at":"2026-12-28T10:00:00Z"}"#
+priv const TASK: str = r#"{"id":1,"summary":"Fix login","description":"Use *PKCE*","column":"todo","version":1,"created_at":"2026-12-28T10:00:00Z","updated_at":"2026-12-28T10:00:00Z","due_date":null}"#
 
 /// One valid request for each operation.
 priv fn every_request() -> Vec<http.TestReq> {
@@ -11,6 +11,8 @@ priv fn every_request() -> Vec<http.TestReq> {
         http.TestReq.post("/tasks").body_json(DRAFT),
         http.TestReq.put("/tasks/1").body_json(r#"{"version":1,"summary":"a","description":"b"}"#),
         http.TestReq.post("/tasks/1/move").body_json(r#"{"column":"doing"}"#),
+        http.TestReq.put("/tasks/1/due_date").body_json(r#"{"due_date":"2027-01-15"}"#),
+        http.TestReq.delete("/tasks/1/due_date"),
         http.TestReq.delete("/tasks/1"),
         http.TestReq.get("/board"),
         http.TestReq.put("/board").body_json(r#"{"version":1,"columns":[]}"#),
@@ -39,6 +41,8 @@ test "the generated client reaches every operation" {
         let edited = client.edit_task(made.id, core.TaskEdit { version: 1, summary: "Fix logout", description: "Now" })?
         assert (edited.summary, edited.description, edited.version) == ("Fix logout", "Now", 2)
         assert client.move_task(made.id, core.MoveTo { column: "doing" })?.column == "doing"
+        assert client.set_due_date(made.id, core.DueDate { due_date: "2027-01-15" })?.due_date == .Some("2027-01-15")
+        assert client.remove_due_date(made.id)?.due_date is .None
         client.delete_task(made.id)?
         assert client.list_tasks()?.is_empty()
         let board = client.get_board()?
@@ -60,6 +64,10 @@ test "raw requests give each operation's status and JSON" {
         assert (edited.status, edited.json<core.Task>()?.summary) == (200, "Fix logout")
         let moved = http.call_req(http.TestReq.post("/tasks/1/move").body_json(r#"{"column":"doing"}"#))
         assert (moved.status, moved.json<core.Task>()?.column) == (200, "doing")
+        let due = http.call_req(http.TestReq.put("/tasks/1/due_date").body_json(r#"{"due_date":"2027-01-15"}"#))
+        assert due.status == 200 && due.body_text()?.ends_with(r#","due_date":"2027-01-15"}"#)
+        let not_due = http.call_req(http.TestReq.delete("/tasks/1/due_date"))
+        assert not_due.status == 200 && not_due.body_text()?.ends_with(r#","due_date":null}"#)
         let gone = http.call_req(http.TestReq.delete("/tasks/1"))
         assert (gone.status, gone.body_text()?) == (204, "")
         let put = http.call_req(http.TestReq.put("/board").body_json(r#"{"version":1,"columns":[{"id":"a","name":"A","next":[]}]}"#))

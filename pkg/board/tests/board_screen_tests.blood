@@ -6,7 +6,7 @@ priv enum BoardTestMsg { Nop }
 priv fn board_test_task(id: u64, column: str, summary: str) -> core.Task {
     core.Task {
         id, summary: summary.clone(), description: "", column: column.clone(), version: 1,
-        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z", due_date: .None,
     }
 }
 
@@ -128,21 +128,161 @@ test "the outline follows the selection, and arrows count the hidden tasks" {
     assert app.row(3).starts_with(" │ Fix login bug     │ │ ┃ Write docs ")
 }
 
-test "only the selected card's outline has the colour of the selected column's name" {
+test "the selected card's outline is bright, not in the accent colour that looks like a warning" {
     let app = board_test_app(board_test_card_board(), 71, 14)
-    let accent = terminal.cell_style(app.rt.grid, 1, 0).fg
-    assert terminal.cell_style(app.rt.grid, 25, 0).fg != accent
-    assert terminal.cell_style(app.rt.grid, 1, 2).fg == accent
-    assert terminal.cell_style(app.rt.grid, 1, 7).fg != accent
-    assert terminal.cell_style(app.rt.grid, 25, 2).fg != accent
+    let selected = terminal.cell_style(app.rt.grid, 1, 2).fg
+    assert selected != terminal.cell_style(app.rt.grid, 1, 0).fg
+    assert selected == terminal.cell_style(app.rt.grid, 3, 3).fg
+    assert selected != terminal.cell_style(app.rt.grid, 1, 7).fg
+    assert selected != terminal.cell_style(app.rt.grid, 25, 2).fg
+}
+
+/// The default board on 2026-12-28 with `count` tasks in `column`, all due on `date`.
+priv fn board_test_due(column: str, date: str, count: u64 = 1) -> BoardScreen {
+    let tasks: Vec<core.Task> = []
+    for i in 1..=count { tasks.push(core.Task { due_date: .Some(date.clone()), ..board_test_task(i, column, "Task $i") }) }
+    let s = BoardScreen.new(core.default_board(), tasks)
+    s.today = std.time.Date { year: 2026, month: 12, day: 28 }
+    s
+}
+
+test "a card says when it is due" {
+    let cases: Vec<(str, str)> = [
+        ("2027-01-15", "Due 15 Jan"),
+        ("2027-01-02", "Due 2 Jan"),
+        ("2028-01-15", "Due 15 Jan 2028"),
+        ("2026-12-29", "Due tomorrow"),
+        ("2026-12-28", "Due today"),
+        ("2026-12-27", "1 day late"),
+        ("2026-12-18", "10 days late"),
+    ]
+    for (date, shown) in cases {
+        let app = board_test_app(board_test_due("todo", date), 71, 14)
+        assert app.row(3).starts_with(" ┃ Task 1            ┃")
+        assert app.row(4).starts_with(" ┃ $shown ")
+        assert app.row(5).starts_with(" ┗")
+    }
+    // Four columns leave 14 cells.
+    let s = board_test_due("todo", "2028-01-15")
+    s.refresh(board_test_wide_flow(), s.tasks.clone())
+    assert board_test_app(s, 80, 24).row(4).starts_with(" ┃ 15 Jan 2028    ┃")
+}
+
+test "a card without a due date in a described task keeps its height" {
+    let task = core.Task { due_date: .Some("2027-01-15"), ..board_test_described(1, "Fix login", "Users get logged out after an hour or so") }
+    let s = BoardScreen.new(core.default_board(), [task, board_test_task(2, "todo", "Plain")])
+    s.today = std.time.Date { year: 2026, month: 12, day: 28 }
+    let app = board_test_app(s, 71, 14)
+    assert app.row(6).starts_with(" ┃ Due 15 Jan        ┃")
+    assert app.row(9).starts_with(" │ Plain ")
+    assert app.row(10).starts_with(" ╰")
+}
+
+/// The colours of the outline and of the last line of the only card on the board.
+priv fn board_test_due_colors(s: BoardScreen, column: u64) -> (terminal.Color, terminal.Color) {
+    let app = board_test_app(s, 71, 14)
+    (terminal.cell_style(app.rt.grid, column * 24 + 1, 2).fg, terminal.cell_style(app.rt.grid, column * 24 + 3, 4).fg)
+}
+
+test "the outline goes from orange to red as the due date comes closer" {
+    let (normal, _) = board_test_due_colors(board_test_due("todo", "2027-01-15"), 0)
+    let seen: Vec<terminal.Color> = [normal]
+    for date in ["2026-12-31", "2026-12-30", "2026-12-29", "2026-12-28"] {
+        let (outline, text) = board_test_due_colors(board_test_due("todo", date), 0)
+        assert outline == text
+        assert !seen.contains(outline)
+        seen.push(outline)
+    }
+    let (late, _) = board_test_due_colors(board_test_due("todo", "2026-11-01"), 0)
+    assert late == seen[4]
+    // Neither of the two: a normal outline at four days, also when the card isn't selected.
+    assert board_test_due_colors(board_test_due("todo", "2027-01-01"), 0).0 == normal
+    let (unselected, _) = board_test_due_colors(board_test_due("doing", "2026-12-28"), 1)
+    assert unselected == seen[4]
+    assert due_color(3) == .Some(tui.Color.hex(0xf2a33a)) && due_color(0) == .Some(tui.Color.hex(0xf03a3a))
+}
+
+test "a task in the last column shows its date without a warning" {
+    let s = board_test_due("done", "2026-12-20")
+    let app = board_test_app(s, 71, 14)
+    assert app.row(4).ends_with("│ Due 20 Dec        │")
+    let (outline, _) = board_test_due_colors(s, 2)
+    assert outline == board_test_due_colors(board_test_due("done", "2027-06-01"), 2).0
+    // A board with one column has no column for finished tasks.
+    s = board_test_due("a", "2026-12-20")
+    s.refresh(board_test_columns("a"), s.tasks.clone())
+    assert board_test_app(s, 71, 14).contains("8 days late")
+}
+
+test "the one-line list shows a short date if there is room" {
+    let app = board_test_app(board_test_due("todo", "2027-01-05", 2), 71, 7)
+    assert app.row(1) == " > Task 1        5 Jan │                       │"
+    assert app.row(2) == "   Task 2        5 Jan │                       │"
+    let soon = board_test_app(board_test_due("todo", "2026-12-28"), 71, 7)
+    assert terminal.cell_style(soon.rt.grid, 17, 1).fg != terminal.cell_style(app.rt.grid, 17, 1).fg
+    assert !board_test_app(board_test_due("todo", "2027-01-05"), 17, 7).contains("Jan")
+}
+
+test "keys and commands change the due date of the selected card" {
+    let s = board_test_screen()
+    board_test_type(mut s, "j")
+    assert board_test_type(mut s, "+") == .ChangeDue { id: 2, change: .Days(1) }
+    assert board_test_key(mut s, '+', terminal.MOD_SHIFT, terminal.KEY_PRESS) == .ChangeDue { id: 2, change: .Days(1) }
+    assert board_test_type(mut s, "-") == .ChangeDue { id: 2, change: .Days(-1) }
+    assert board_test_type(mut s, "D") == .ChangeDue { id: 2, change: .Remove }
+    let jan = std.time.Date { year: 2027, month: 1, day: 15 }
+    for (command, change) in [
+        (":set due_date +1d", core.DueChange.Days(1)),
+        (":set  due_date  -2w ", core.DueChange.Days(-14)),
+        (":set due_date +1m", core.DueChange.Months(1)),
+        (":set due_date 2027-01-15", core.DueChange.On(jan)),
+        (":remove due_date", core.DueChange.Remove),
+    ] {
+        board_test_type(mut s, command)
+        assert board_test_enter(mut s) == .ChangeDue { id: 2, change }
+    }
+}
+
+test "a wrong due date command says what works" {
+    let s = board_test_screen()
+    for (command, answer) in [
+        (":set due_date", " A due date looks like 2027-01-15, +1d, -2w or +1m"),
+        (":set due_date soon", " A due date looks like 2027-01-15, +1d, -2w or +1m"),
+        (":set due_date +1d +1d", " A due date looks like 2027-01-15, +1d, -2w or +1m"),
+        (":set colour red", " Unknown command: set colour red"),
+        (":remove", " Unknown command: remove"),
+        (":remove due_date now", " Unknown command: remove due_date now"),
+    ] {
+        board_test_type(mut s, command)
+        assert board_test_enter(mut s) == .Redraw
+        assert board_test_footer(s) == answer
+    }
+}
+
+test "a due date command never reaches another task" {
+    let s = board_test_screen()
+    board_test_type(mut s, ":remove due_date")
+    // Task 1 moves and stays selected; then it is deleted and task 2 takes its place.
+    s.refresh(core.default_board(), [board_test_task(1, "doing", "Fix login"), board_test_task(2, "todo", "Add search")])
+    assert board_test_enter(mut s) == .ChangeDue { id: 1, change: .Remove }
+    s = board_test_screen()
+    board_test_type(mut s, ":remove due_date")
+    s.refresh(core.default_board(), [board_test_task(2, "todo", "Add search")])
+    assert board_test_enter(mut s) == .Redraw
+    assert board_test_footer(s) == " Nothing changed: the task is no longer on the board"
+    s = BoardScreen.new(core.default_board(), [])
+    assert board_test_type(mut s, "+") == .None
+    board_test_type(mut s, ":remove due_date")
+    assert board_test_enter(mut s) == .Redraw
+    assert board_test_footer(s) == " No task is selected"
 }
 
 test "without room for a card, tasks are one line each" {
-    let app = board_test_app(board_test_card_board(), 71, 9)
+    let app = board_test_app(board_test_card_board(), 71, 10)
     assert app.row(0) == " Todo (3)              │ Doing (1)             │ Done (1)"
     assert app.row(1) == " > Fix login bug       │ Write docs            │ Set up repo"
     assert app.row(3) == "   Dark mode           │                       │"
-    app = board_test_app(board_test_card_board(), 71, 10)
+    app = board_test_app(board_test_card_board(), 71, 11)
     assert app.row(3).starts_with(" ┃ Fix login bug ")
     app = board_test_app(board_test_card_board(), 11, 20)
     assert app.row(1) == " > Fix lo…"
@@ -728,7 +868,7 @@ priv fn board_test_crowded() -> BoardScreen {
         columns.push(core.Column { id: "c$i", name: "Column $i", next })
     }
     let tasks: Vec<core.Task> = []
-    for i in 1..=200 { tasks.push(core.Task { description: "word ".repeat(i % 12), ..board_test_task(i, "c7", "Task $i") }) }
+    for i in 1..=200 { tasks.push(core.Task { description: "word ".repeat(i % 12), due_date: if i % 2 == 0 { .Some("2027-01-15") } else { .None }, ..board_test_task(i, "c7", "Task $i") }) }
     BoardScreen.new(core.Board { version: 1, columns }, tasks)
 }
 

@@ -27,6 +27,7 @@ priv layer FakeTracker: TrackerApi {
                 version: 1,
                 created_at: "2026-12-28T10:00:00Z",
                 updated_at: "2026-12-28T10:00:00Z",
+                due_date: .None,
             }
             s.tasks.push(made.clone())
             made
@@ -48,6 +49,20 @@ priv layer FakeTracker: TrackerApi {
     fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { Error } {
         let old = fake_task(state, id)?
         let changed = core.Task { column: target.column.clone(), version: old.version + 1, ..old }
+        fake_replace(state, changed)
+        changed
+    }
+
+    fn set_due_date(id: u64, due: core.DueDate) -> core.Task fails { Error } {
+        let old = fake_task(state, id)?
+        let changed = core.Task { due_date: .Some(due.due_date.clone()), version: old.version + 1, ..old }
+        fake_replace(state, changed)
+        changed
+    }
+
+    fn remove_due_date(id: u64) -> core.Task fails { Error } {
+        let old = fake_task(state, id)?
+        let changed = core.Task { due_date: .None, version: old.version + 1, ..old }
         fake_replace(state, changed)
         changed
     }
@@ -88,6 +103,8 @@ priv layer RefusingTracker(move error: Error): TrackerApi {
     fn create_task(_draft: core.TaskDraft) -> core.Task fails { Error } { fail error.clone() }
     fn edit_task(_id: u64, _edit: core.TaskEdit) -> core.Task fails { Error } { fail error.clone() }
     fn move_task(_id: u64, _target: core.MoveTo) -> core.Task fails { Error } { fail error.clone() }
+    fn set_due_date(_id: u64, _due: core.DueDate) -> core.Task fails { Error } { fail error.clone() }
+    fn remove_due_date(_id: u64) -> core.Task fails { Error } { fail error.clone() }
     fn delete_task(_id: u64) fails { Error } { fail error.clone() }
     fn get_board() -> core.Board fails { Error } { fail error.clone() }
     fn replace_board(_edit: core.BoardEdit) -> core.Board fails { Error } { fail error.clone() }

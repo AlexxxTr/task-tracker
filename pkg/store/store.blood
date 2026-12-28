@@ -28,6 +28,7 @@ pub layer Sqlite(path: str): api.TrackerApi needs { std.sys.Fs, std.sys.Clock, s
             version: 1,
             created_at: now.clone(),
             updated_at: now,
+            due_date: .None,
         }
         let _ = change(mut db, "INSERT INTO tasks (summary, description, column_id, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", [
             text(task.summary), text(task.description), text(task.column),
@@ -64,6 +65,15 @@ pub layer Sqlite(path: str): api.TrackerApi needs { std.sys.Fs, std.sys.Clock, s
         commit(mut db)?
         task
     }
+
+    fn set_due_date(id: u64, due: core.DueDate) -> core.Task fails { api.Error } {
+        try { core.validate_due_date(due.due_date)? } catch {
+            core.Invalid { reason } => fail api.Error.Invalid { reason }
+        }
+        change_due(path, id, .Some(due.due_date.clone()))?
+    }
+
+    fn remove_due_date(id: u64) -> core.Task fails { api.Error } { change_due(path, id, .None)? }
 
     fn delete_task(id: u64) fails { api.Error } {
         let db = begin_write(path)?
@@ -112,14 +122,28 @@ priv fn has_column(columns: Vec<core.Column>, id: str) -> bool {
 
 priv fn timestamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
 
+/// Without a real change the version stays, so an edit started before can still be saved.
+priv fn change_due(path: str, id: u64, due: Option<str>) -> core.Task
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    let db = begin_write(path)?
+    defer bsqlite.Database.close(move db)
+    let task = first_task(query(mut db, TASK_BY_ID, [int(id)])?)?
+    if task.due_date == due { return task }
+    task.due_date = due.clone()
+    update_task(mut db, mut task)?
+    commit(mut db)?
+    task
+}
+
 /// Saves `task` as its next version.
 priv fn update_task(mut db: bsqlite.Database, mut task: core.Task) needs { std.sys.Fs, std.sys.Clock } fails { api.Error } {
     if task.version >= MAX_VERSION { fail at_max_version("Task ${task.id}") }
     task.version += 1
     task.updated_at = timestamp()
-    let _ = change(mut db, "UPDATE tasks SET summary = ?, description = ?, column_id = ?, version = ?, updated_at = ? WHERE id = ?", [
+    let _ = change(mut db, "UPDATE tasks SET summary = ?, description = ?, column_id = ?, version = ?, updated_at = ?, due_date = ? WHERE id = ?", [
         text(task.summary), text(task.description), text(task.column),
-        int(task.version), text(task.updated_at), int(task.id),
+        int(task.version), text(task.updated_at),
+        if task.due_date is .Some(date) { text(date) } else { .Null }, int(task.id),
     ])?
 }
 
@@ -241,6 +265,7 @@ priv fn task_from(row: bsqlite.OutRow) -> core.Task fails { api.Error } {
         version: number_at(row, 4, place)?,
         created_at: text_at(row, 5, place)?,
         updated_at: text_at(row, 6, place)?,
+        due_date: due_date_at(row, 7, place)?,
     }
 }
 
@@ -266,4 +291,12 @@ priv fn text_at(row: bsqlite.OutRow, index: u64, place: str) -> str fails { api.
     let .Some(cell) = row.vals.get_view(index) else { fail damaged(place) }
     let .Some(value) = cell.as_str() else { fail damaged(place) }
     value
+}
+
+priv fn due_date_at(row: bsqlite.OutRow, index: u64, place: str) -> Option<str> fails { api.Error } {
+    let .Some(cell) = row.vals.get_view(index) else { fail damaged(place) }
+    if cell.is_null() { return .None }
+    let date = text_at(row, index, place)?
+    if (try core.validate_due_date(date)) is .Err(_) { fail damaged(place) }
+    .Some(date)
 }

@@ -1,0 +1,59 @@
+namespace board
+
+/// Days before the due date from which a task warns.
+priv const DUE_WARNING_DAYS: i64 = 3
+/// From this many days away a date needs its year.
+priv const DUE_NEAR_DAYS: i64 = 300
+
+/// A due date in words, and the colour that warns for it.
+@derive(std.Default)
+priv struct DueNote {
+    text: str = "", // empty without a due date
+    color: Option<tui.Color> = .None,
+}
+
+/// The days from `today` until `task` is due; negative when it is late.
+priv fn due_days(task: core.Task, today: std.time.Date) -> Option<i64> {
+    let .Some(date) = core.due_on(task) else { return .None }
+    .Some(std.time.days_from_civil(date) - std.time.days_from_civil(today))
+}
+
+/// Orange at first, red on the due date and after it.
+priv fn due_color(days: i64) -> Option<tui.Color> {
+    if days > DUE_WARNING_DAYS { return .None }
+    .Some(tui.Color.hex(match days { 3 => 0xf2a33a, 2 => 0xf2803a, 1 => 0xef5f3a, _ => 0xf03a3a }))
+}
+
+/// For a card, in at most `width` cells if that is possible without cutting the date. A finished
+/// task has only its date.
+priv fn due_card_note(task: core.Task, today: std.time.Date, is_finished: bool, width: u64) -> DueNote {
+    let (.Some(date), .Some(days)) = (core.due_on(task), due_days(task, today)) else { return DueNote {} }
+    let is_near = days < DUE_NEAR_DAYS && days > -DUE_NEAR_DAYS
+    let short = if is_near { due_short(date) } else { "${due_short(date)} ${date.year}" }
+    let plain = if short.len() + 4 <= width { "Due $short" } else { short }
+    if is_finished { return DueNote { text: plain } }
+    let text = match days {
+        0 => "Due today",
+        1 => "Due tomorrow",
+        _ => if days < 0 { due_late(days) } else { plain },
+    }
+    DueNote { text, color: due_color(days) }
+}
+
+/// For the task view: the date as commands take it, and how far away it is.
+priv fn due_note(task: core.Task, today: std.time.Date, is_finished: bool) -> DueNote {
+    let (.Some(date), .Some(days)) = (core.due_on(task), due_days(task, today)) else { return DueNote {} }
+    let text = "Due ${std.time.format_date(date)}"
+    if is_finished { return DueNote { text } }
+    let distance = match days {
+        0 => "today",
+        1 => "tomorrow",
+        _ => if days < 0 { due_late(days) } else { "in $days days" },
+    }
+    DueNote { text: "$text ($distance)", color: due_color(days) }
+}
+
+priv fn due_late(days: i64) -> str { if days == -1 { "1 day late" } else { "${-days} days late" } }
+
+/// Like `15 Jan`.
+priv fn due_short(date: std.time.Date) -> str { "${date.day.to_u64()} ${std.time.month_short(date.month)}" }

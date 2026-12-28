@@ -28,7 +28,7 @@ test "a new file and an empty one are marked as the tracker's" {
         std.sys.write_text(empty, "")?
         for path in [dir.join("new.db")?, empty] {
             prepare(path)?
-            assert user_version(path)? == .Some(1)
+            assert user_version(path)? == .Some(2)
             provide { Sqlite(path) } { assert api.TrackerApi.get_board()? == core.default_board() }
         }
     }
@@ -51,6 +51,7 @@ test "a database of another program is refused and not changed" {
         for sql in [
             "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('mine')",
             "CREATE TABLE notes (body TEXT); PRAGMA user_version = 1",
+            "CREATE TABLE notes (body TEXT); PRAGMA user_version = 2",
             "CREATE TABLE notes (body TEXT); PRAGMA user_version = 7",
             "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT)",
             "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE board (id INTEGER PRIMARY KEY, name TEXT)",
@@ -90,20 +91,61 @@ test "a file of a newer tracker is refused and not changed" {
         defer dir.close() ?? ()
         let path = dir.join("tracker.db")?
         prepare(path)?
-        raw_exec(path, "ALTER TABLE tasks ADD COLUMN owner TEXT; PRAGMA user_version = 2")?
+        raw_exec(path, "ALTER TABLE tasks ADD COLUMN owner TEXT; PRAGMA user_version = 3")?
         let before = folder_content(dir)?
         assert unavailable_reason(try prepare(path)) == NEWER
         assert folder_content(dir)? == before
     }
 }
 
-/// Makes a file as trackers did before they marked it, holding one task.
-fn make_unmarked(path: str) -> core.Task
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error, bsqlite.Error } {
-    prepare(path)?
-    let task = provide { Sqlite(path) } { api.TrackerApi.create_task(draft("Keep me"))? }
-    raw_exec(path, "PRAGMA user_version = 0")?
-    task
+// The tables as trackers made them before tasks had due dates.
+const OLD_TABLES: str = "CREATE TABLE board (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, columns TEXT NOT NULL); CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, summary TEXT NOT NULL, description TEXT NOT NULL, column_id TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+
+/// Makes a file as trackers did before tasks had due dates, holding one task.
+fn make_old(path: str, version: u64) -> core.Task needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = std.json.encode(core.default_board().columns)
+    raw_exec(path, "$OLD_TABLES; INSERT INTO board VALUES (1, 1, '$columns'); INSERT INTO tasks VALUES (4, 'Keep me', 'Text', 'doing', 3, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'); PRAGMA user_version = $version")?
+    core.Task {
+        id: 4, summary: "Keep me", description: "Text", column: "doing", version: 3,
+        created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", due_date: .None,
+    }
+}
+
+test "a file from before due dates gets them and keeps its tasks and next id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        for version in [0u64, 1] {
+            let path = dir.join("$version.db")?
+            let task = make_old(path, version)?
+            prepare(path)?
+            assert user_version(path)? == .Some(2)
+            provide { Sqlite(path) } {
+                assert api.TrackerApi.list_tasks()? == [task]
+                assert api.TrackerApi.get_board()? == core.default_board()
+                let due = api.TrackerApi.set_due_date(4, core.DueDate { due_date: "2027-01-15" })?
+                assert api.TrackerApi.get_task(4)? == due && due.due_date == .Some("2027-01-15")
+                assert api.TrackerApi.create_task(draft("Next"))?.id == 5
+            }
+            let before = std.sys.Fs.read(path)?
+            prepare(path)?
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "several trackers may upgrade the same file at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        for round in 0..10u64 {
+            let path = dir.join("$round.db")?
+            let task = make_old(path, 1)?
+            let ready = std.tasks.par_map([1u64, 2, 3, 4], { _ => (try prepare(path)) == .Ok(()) })
+            assert !ready.contains(false)
+            provide { Sqlite(path) } { assert api.TrackerApi.list_tasks()? == [task] }
+        }
+    }
 }
 
 test "a tracker file from before the mark is accepted, marked and keeps its tasks" {
@@ -111,10 +153,10 @@ test "a tracker file from before the mark is accepted, marked and keeps its task
         let dir = std.r#test.TempDir.with_prefix("tracker-store")?
         defer dir.close() ?? ()
         let path = dir.join("tracker.db")?
-        let task = make_unmarked(path)?
-        assert user_version(path)? == .Some(0)
+        let task = make_old(path, 0)?
+        assert user_version(path)? is .Some(0)
         prepare(path)?
-        assert user_version(path)? == .Some(1)
+        assert user_version(path)? == .Some(2)
         provide { Sqlite(path) } {
             assert api.TrackerApi.list_tasks()? == [task]
             assert api.TrackerApi.get_board()? == core.default_board()
@@ -128,10 +170,10 @@ test "preparing the same unmarked file in parallel works" {
         defer dir.close() ?? ()
         for round in 0..10u64 {
             let path = dir.join("$round.db")?
-            let task = make_unmarked(path)?
+            let task = make_old(path, 0)?
             let ready = std.tasks.par_map([1u64, 2, 3, 4], { _ => (try prepare(path)) == .Ok(()) })
             assert !ready.contains(false)
-            assert user_version(path)? == .Some(1)
+            assert user_version(path)? == .Some(2)
             provide { Sqlite(path) } { assert api.TrackerApi.list_tasks()? == [task] }
         }
     }
@@ -219,8 +261,8 @@ test "a tracker file from before the mark, without WAL, is marked after waiting 
         let dir = std.r#test.TempDir.with_prefix("tracker-store")?
         defer dir.close() ?? ()
         let path = dir.join("tracker.db")?
-        make_without_wal(path)?
-        raw_exec(path, "PRAGMA user_version = 0")?
+        let _ = make_old(path, 0)?
+        assert journal_mode(path)? == "delete"
         let reading = std.sync.Atomic.new(false)
         scope {
             let reader = fork { try read_slowly(path, reading, std.time.millis(300)) }
@@ -229,7 +271,7 @@ test "a tracker file from before the mark, without WAL, is marked after waiting 
             assert reader.join_ok().is_ok()
             assert ready == .Ok(())
         }
-        assert user_version(path)? == .Some(1) && journal_mode(path)? == "wal"
+        assert user_version(path)? == .Some(2) && journal_mode(path)? == "wal"
     }
 }
 

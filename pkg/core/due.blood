@@ -1,0 +1,62 @@
+namespace core
+
+/// A change to a due date, as typed or as given by a key.
+@derive(Copy, Eq, Show)
+pub enum DueChange {
+    On { date: std.time.Date },
+    Days { count: i64 },
+    Months { count: i64 },
+    Remove,
+}
+
+/// Reads a date such as `2027-01-15` or a shift such as `+1d`, `-2w` or `+1m`.
+pub fn parse_due_change(text: str) -> DueChange fails { Invalid } {
+    let typed = text.trim()
+    if date_from(typed) is .Some(date) { return .On(date) }
+    let sign: i64 = if typed.starts_with("+") { 1 } else if typed.starts_with("-") { -1 } else { fail due_forms() }
+    if typed.len() < 3 { fail due_forms() }
+    let count: i64 = 0
+    for i in 1..typed.len() - 1 {
+        let digit = typed.byte(i)
+        if digit < '0' || digit > '9' { fail due_forms() }
+        // Longer than all years together, so more digits change nothing and can't overflow.
+        count = std.num.min(count * 10 + (digit - '0').to_i64(), 9_999_999)
+    }
+    match typed.byte(typed.len() - 1) {
+        'd' | 'D' => .Days(sign * count),
+        'w' | 'W' => .Days(sign * count * 7),
+        'm' | 'M' => .Months(sign * count),
+        _ => fail due_forms(),
+    }
+}
+
+/// The due date after `change`. A shift counts from `current`, or from `today` without one.
+pub fn changed_due(current: Option<str>, change: DueChange, today: std.time.Date) -> Option<str> fails { Invalid } {
+    let start = date_in(current) ?? today
+    let date: Option<std.time.Date> = match change {
+        .On { date } => .Some(date),
+        .Days { count } => std.time.add_days_checked(start, count),
+        .Months { count } => std.time.add_months_checked(start, count),
+        .Remove => {
+            if current is .None { fail Invalid { reason: "There is no due date" } }
+            return .None
+        },
+    }
+    if date is .Some(d) && d.year >= 1 && d.year <= 9999 { return .Some(std.time.format_date(d)) }
+    fail Invalid { reason: "The due date must be in the years 1 to 9999" }
+}
+
+pub fn due_on(task: Task) -> Option<std.time.Date> { date_in(task.due_date) }
+
+pub fn validate_due_date(text: str) fails { Invalid } {
+    if date_from(text) is .None { fail Invalid { reason: "A due date must be a real date like 2027-01-15" } }
+}
+
+priv fn date_in(text: Option<str>) -> Option<std.time.Date> { if text is .Some(t) { date_from(t) } else { .None } }
+
+/// The year 0 is left out: people count from 1.
+priv fn date_from(text: str) -> Option<std.time.Date> {
+    if (try std.time.parse_date(text)) is .Ok(date) && date.year >= 1 { .Some(date) } else { .None }
+}
+
+priv fn due_forms() -> Invalid { Invalid { reason: "A due date looks like 2027-01-15, +1d, -2w or +1m" } }

@@ -6,7 +6,7 @@ priv enum TaskTestMsg { Nop }
 priv fn task_test_screen(summary: str) -> TaskScreen {
     TaskScreen.new(core.Task {
         id: 7, summary: summary.clone(), description: "", column: "todo", version: 1,
-        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z", due_date: .None,
     })
 }
 
@@ -44,7 +44,7 @@ test "the task view shows the summary, the body and key hints" {
     assert app.row(1) == ""
     assert app.row(2) == " line 0"
     assert app.row(3) == " line 1"
-    assert app.row(9) == " j/k scroll  e edit  q back"
+    assert app.row(9) == " j/k scroll  e edit  +/- D due  q back"
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
@@ -116,7 +116,7 @@ test "holding a key scrolls but doesn't repeat an action" {
     assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
     task_test_type(mut s, "jj")
     assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " line 0")
-    let commands: Vec<u32> = ['q', 'e', terminal.KEY_ESCAPE]
+    let commands: Vec<u32> = ['q', 'e', '+', '-', 'D', ':', terminal.KEY_ESCAPE]
     for code in commands {
         assert task_test_key(mut s, code, 0, terminal.KEY_REPEAT) == .None
     }
@@ -190,7 +190,7 @@ test "a message replaces the key hints until the next key" {
         assert task_test_key(mut s, 'e', 0, terminal.KEY_RELEASE) == .None
         assert task_test_draw(mut s, 40, 10, 2).contains("Not saved")
         assert task_test_type(mut s, keys) == .Redraw
-        assert task_test_draw(mut s, 40, 10, 2).row(9) == " j/k scroll  e edit  q back"
+        assert task_test_draw(mut s, 40, 10, 2).row(9) == " j/k scroll  e edit  +/- D due  q back"
     }
 }
 
@@ -224,5 +224,67 @@ test "a message in the task view draws at every small size" {
             let app = task_test_draw(mut s, width, height, 30)
             assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
         }
+    }
+}
+
+test "keys and commands change the due date from the task view" {
+    let s = task_test_screen("Fix login")
+    assert task_test_type(mut s, "+") == .ChangeDue { id: 7, change: .Days(1) }
+    assert task_test_type(mut s, "-") == .ChangeDue { id: 7, change: .Days(-1) }
+    assert task_test_type(mut s, "D") == .ChangeDue { id: 7, change: .Remove }
+    task_test_type(mut s, ":set due_date +2w")
+    assert task_test_draw(mut s, 40, 10, 2).row(9) == " :set due_date +2w█"
+    assert task_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .ChangeDue { id: 7, change: .Days(14) }
+    assert task_test_draw(mut s, 40, 10, 2).row(9).starts_with(" j/k scroll")
+    task_test_type(mut s, ":remove due_date")
+    assert task_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .ChangeDue { id: 7, change: .Remove }
+}
+
+test "a command in the task view can be cancelled, go back or be wrong" {
+    let s = task_test_screen("Fix login")
+    task_test_type(mut s, ":q")
+    assert task_test_key(mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS) == .Redraw
+    assert task_test_type(mut s, "x") == .None
+    task_test_type(mut s, ":q")
+    assert task_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Back
+    for (command, answer) in [
+        (":board", " :board works on the board; press q first"),
+        (":nope", " Unknown command: nope"),
+        (":set due_date 5", " A due date looks like 2027-01-15, +1d, -2w or +1m"),
+    ] {
+        task_test_type(mut s, command)
+        assert task_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Redraw
+        assert task_test_draw(mut s, 60, 10, 2).row(9) == answer
+    }
+    // A message that comes while typing waits until the line closes.
+    task_test_type(mut s, ":se")
+    s.set_message("Saved")
+    assert task_test_draw(mut s, 60, 10, 2).row(9) == " :se█"
+    task_test_key(mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    assert task_test_draw(mut s, 60, 10, 2).row(9) == " Saved"
+}
+
+test "holding : opens one empty command line in the task view" {
+    let s = task_test_screen("Fix login")
+    task_test_type(mut s, ":")
+    task_test_key(mut s, ':', 0, terminal.KEY_REPEAT)
+    assert task_test_draw(mut s, 40, 10, 2).row(9) == " :█"
+}
+
+test "the task view shows the due date under the summary" {
+    let s = task_test_screen("Fix login")
+    let today = std.time.Date { year: 2026, month: 12, day: 28 }
+    for (date, finished, shown) in [
+        ("2027-01-15", false, " Due 2027-01-15 (in 18 days)"),
+        ("2026-12-29", false, " Due 2026-12-29 (tomorrow)"),
+        ("2026-12-28", false, " Due 2026-12-28 (today)"),
+        ("2026-12-27", false, " Due 2026-12-27 (1 day late)"),
+        ("2026-12-20", true, " Due 2026-12-20"),
+    ] {
+        s.task.due_date = .Some(date.clone())
+        s.due = due_note(s.task, today, finished)
+        let app = task_test_draw(mut s, 40, 10, 2)
+        assert app.row(1) == shown
+        assert app.row(3) == " line 0"
     }
 }

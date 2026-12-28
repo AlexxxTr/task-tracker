@@ -7,6 +7,8 @@ priv layer AppBrokenTracker: api.TrackerApi {
     fn create_task(draft: core.TaskDraft) -> core.Task fails { api.Error } { fail app_test_broken() }
     fn edit_task(id: u64, edit: core.TaskEdit) -> core.Task fails { api.Error } { fail app_test_broken() }
     fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn set_due_date(id: u64, due: core.DueDate) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn remove_due_date(id: u64) -> core.Task fails { api.Error } { fail app_test_broken() }
     fn delete_task(id: u64) fails { api.Error } { fail app_test_broken() }
     fn get_board() -> core.Board fails { api.Error } { fail app_test_broken() }
     fn replace_board(edit: core.BoardEdit) -> core.Board fails { api.Error } { fail app_test_broken() }
@@ -84,6 +86,40 @@ test "a new task is stored in the first column and selected" {
             assert tasks[1].summary == "Second" && tasks[1].description == "New text" && tasks[1].column == "todo"
             assert app_shows(mut a, "┃ Second")
             assert !std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "a due date is stored from the board and the task view, counting from the stored one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let id = api.TrackerApi.create_task(app_test_draft("Pay rent"))?.id
+            let a = App.open("")
+            a.set_today(std.time.parse_date("2026-12-28")?)
+            app_type(mut a, "+")
+            assert api.TrackerApi.get_task(id)?.due_date == .Some("2026-12-29")
+            assert app_shows(mut a, "Due tomorrow")
+            let _ = api.TrackerApi.set_due_date(id, core.DueDate { due_date: "2027-01-31" })?
+            app_type(mut a, ":set due_date +1m\n")
+            assert api.TrackerApi.get_task(id)?.due_date == .Some("2027-02-28")
+
+            app_type(mut a, "\n:set due_date -2d\n")
+            assert app_shows(mut a, "Due 2027-02-26 (in 60 days)")
+            a.set_today(std.time.parse_date("2027-02-26")?)
+            assert app_shows(mut a, "Due 2027-02-26 (today)")
+            app_type(mut a, "D")
+            assert api.TrackerApi.get_task(id)?.due_date is .None
+            assert app_shows(mut a, "Removed the due date 2027-02-26")
+            app_type(mut a, "D")
+            assert app_shows(mut a, "There is no due date")
+            app_type(mut a, "q")
+            app_type(mut a, ":set due_date 9999-12-31\n+")
+            assert app_shows(mut a, "The due date must be in the years 1 to 9999")
+            assert api.TrackerApi.get_task(id)?.due_date == .Some("9999-12-31")
         }
     }
 }
@@ -808,14 +844,18 @@ test "the watcher announces changes until it is cancelled" {
             let waker = wake.waker()
             let status = std.sync.Mutex.new("API :8080")
             defer { let _ = std.sync.Mutex.into_inner(move status) }
-            scope {
-                let watcher = fork { app_watch(status, inbox, waker) }
-                defer std.tasks.Task.cancel(move watcher)
-                let _ = inbox.recv()?
-                let _ = api.TrackerApi.create_task(app_test_draft("New"))?
-                let _ = inbox.recv()?
-                status.with { mut text => text = "API off: broken" }
-                let _ = inbox.recv()?
+            provide { std.sys.Clock.Test } {
+                scope {
+                    let watcher = fork { app_watch(status, inbox, waker) }
+                    defer std.tasks.Task.cancel(move watcher)
+                    let _ = inbox.recv()?
+                    let _ = api.TrackerApi.create_task(app_test_draft("New"))?
+                    let _ = inbox.recv()?
+                    status.with { mut text => text = "API off: broken" }
+                    let _ = inbox.recv()?
+                    std.sys.Clock.Test.advance(std.time.seconds(86_400))
+                    let _ = inbox.recv()?
+                }
             }
         }
     }
