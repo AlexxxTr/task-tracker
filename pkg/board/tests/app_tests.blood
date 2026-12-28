@@ -250,6 +250,45 @@ test "what happens during the help shows when it closes, and Ctrl-C still asks" 
     }
 }
 
+test "no key is explained in cut-off text on a common terminal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            for keys in ["?", "?\n?", "?q:board\n?"] {
+                app_type(mut a, keys)
+                for width in [55u16, 75, 76, 80, 120] {
+                    let screen = tui.TestApp.new<AppMsg>(width, 40)
+                    let _ = screen.draw { mut v => a.draw(mut v) }
+                    std.test.assert_eq("$keys at $width", screen.contains("…"), false)
+                }
+            }
+        }
+    }
+}
+
+test ":q typed while reading a task never quits, also when that task is deleted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            app_type(mut a, "\n:")
+            api.TrackerApi.delete_task(1)?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "Todo (1)") && app_shows(mut a, "go back to the board")
+            assert app_type(mut a, "q\n") == .Redraw
+            assert app_shows(mut a, "\"One\" was deleted")
+            assert app_type(mut a, ":q\n") == .Quit
+        }
+    }
+}
+
 test "the help scrolls in a small terminal and draws at every size" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-app")?

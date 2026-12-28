@@ -34,6 +34,8 @@ One list of commands feeds both the suggestions and the help, so they can't disa
   `15 Jan → 22 Jan`, or only the new date if there was none. Anything else can still be typed.
 - The task view leaves out `:board`, and there `:q` goes back. The due date commands need a selected
   task.
+- If the task being read is deleted elsewhere while a command is typed, the line stays open over the
+  board, and `:q` still only goes back.
 - The list takes rows from the board, which may then show one line per task. In a very small terminal
   the list shrinks and disappears before the selected task does.
 
@@ -45,4 +47,5 @@ One list of commands feeds both the suggestions and the help, so they can't disa
   Ctrl-C works as on the screen below.
 - While text is typed or a question is open, `?` doesn't open the help.
 - What happens meanwhile, such as a task deleted elsewhere, shows once the help closes.
-- The key hints on the last line name `? help`; in a narrow terminal it is the last hint to go.
+- The key hints on the last line name `? help`; in a narrow terminal it is the last hint to
+  go, except in the board setup, where saving and going back come first.

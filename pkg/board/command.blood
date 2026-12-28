@@ -5,6 +5,7 @@ namespace board
 priv struct CommandLine {
     text: str = "",
     typed: str = "", // the text without what Tab put there, which decides the suggestions
+    from_task: bool = false, // opened while reading a task, where `:q` only goes back
 }
 
 /// Where a command is typed, and for which task.

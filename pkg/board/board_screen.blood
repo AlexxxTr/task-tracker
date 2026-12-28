@@ -109,7 +109,7 @@ pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
 /// Goes on with a command line that was opened for task `id` on another screen. If that task isn't the
 /// selected one, the command changes nothing.
 fn BoardScreen.resume_command(mut s: BoardScreen, line: CommandLine, id: u64) {
-    s.prompt = .Command { line: line.clone(), id: .Some(id) }
+    s.prompt = .Command { line: CommandLine { from_task: true, ..line.clone() }, id: .Some(id) }
 }
 
 /// Whether keys are commands of the board, not text or the answer to a question.
@@ -232,13 +232,13 @@ priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardActio
 
 /// `id` is the task that was selected when the command line opened.
 priv fn board_on_command_key(mut s: BoardScreen, move line: CommandLine, id: Option<u64>, ev: terminal.Event) -> BoardAction {
-    match command_key(mut line, ev, board_command_place(s, id)) {
+    match command_key(mut line, ev, board_command_place(s, line, id)) {
         .Typed => { s.prompt = .Command { line, id } },
         .Cancelled => {},
         .Entered => match parse_command(line.text) {
             .Nothing => {},
             .Setup => return .OpenSetup,
-            .Quit => return .Quit,
+            .Quit => if !line.from_task { return .Quit },
             .Wrong(reason) => { s.message = reason.clone() },
             .ChangeDue(change) => {
                 if id is .None {
@@ -254,10 +254,10 @@ priv fn board_on_command_key(mut s: BoardScreen, move line: CommandLine, id: Opt
     .Redraw
 }
 
-priv fn board_command_place(s: BoardScreen, id: Option<u64>) -> CommandPlace {
+priv fn board_command_place(s: BoardScreen, line: CommandLine, id: Option<u64>) -> CommandPlace {
     let task: Option<core.Task> = .None
     if id is .Some(wanted) && board_task_index(s, wanted) is .Some(i) { task = .Some(s.tasks[i].clone()) }
-    CommandPlace { on_board: true, task, today: s.today }
+    CommandPlace { on_board: !line.from_task, task, today: s.today }
 }
 
 priv fn board_on_picker_key(mut s: BoardScreen, id: u64, side: BoardSide, move targets: Vec<core.Column>, at: u64, ev: terminal.Event) -> BoardAction {
@@ -392,7 +392,7 @@ priv fn board_window_start(selected: u64, shown: u64, total: u64) -> u64 {
 pub fn draw_board<Msg>(s: BoardScreen, status: str, width: u16, height: u16, mut v: tui.View<Msg>) {
     if width == 0 || height == 0 { return }
     let suggestions: Vec<Suggestion> = match s.prompt {
-        .Command { line, id } => command_suggestions(line, board_command_place(s, id)),
+        .Command { line, id } => command_suggestions(line, board_command_place(s, line, id)),
         _ => [],
     }
     let choices = match s.prompt { .Move { targets, .. } => targets.len(), _ => suggestions.len() }

@@ -52,15 +52,15 @@ priv fn help_left(topic: HelpTopic) -> Vec<HelpLine> {
     let (moves, others): (Vec<(str, str)>, Vec<(str, str)>) = match topic {
         .Board => (
             [("h l", "previous / next column"), ("j k", "next / previous task"), ("gg G", "first / last task"), ("Enter", "read the task")],
-            [(":", "type a command; Tab completes it"), ("r", "reload"), ("q Ctrl-C", "quit")],
+            [(":", "type a command"), ("r", "reload"), ("q Ctrl-C", "quit")],
         ),
         .Task => (
             [("j k", "scroll down / up"), ("gg G", "top / bottom"), ("q Esc", "go back to the board")],
-            [(":", "type a command; Tab completes it"), ("Ctrl-C", "quit")],
+            [(":", "type a command"), ("Ctrl-C", "quit")],
         ),
         .Setup => (
-            [("j k", "next / previous"), ("Tab", "switch between columns and moves")],
-            [("s", "save"), ("q", "go back; asks if something isn't saved"), ("Ctrl-C", "quit; asks if something isn't saved")],
+            [("j k", "next / previous"), ("Tab", "switch columns / moves")],
+            [("s", "save"), ("q", "go back; asks if unsaved"), ("Ctrl-C", "quit; asks if unsaved")],
         ),
     }
     let lines = help_lines("Move around", moves)
@@ -73,12 +73,12 @@ priv fn help_left(topic: HelpTopic) -> Vec<HelpLine> {
 priv fn help_right(topic: HelpTopic) -> Vec<HelpLine> {
     match topic {
         .Board => help_lines("Change tasks", [
-            ("o", "write a new task"), ("e", "edit"), ("H L", "move to a column on the left / right"),
+            ("o", "write a new task"), ("e", "edit"), ("H L", "move to the left / right"),
             ("+ -", "due a day later / earlier"), ("D", "remove the due date"), ("dd", "delete, after a question"),
         ]),
         .Task => help_lines("Change the task", [("e", "edit"), ("+ -", "due a day later / earlier"), ("D", "remove the due date")]),
         .Setup => help_lines("Change the board", [
-            ("Space", "allow or forbid the selected move"), ("o r", "add / rename a column"),
+            ("Space", "allow / forbid the move"), ("o r", "add / rename a column"),
             ("J K", "move the column down / up"), ("dd", "remove the column"),
         ]),
     }
