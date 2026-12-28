@@ -1,18 +1,70 @@
 namespace store
 
-/// Creates the folder, file and tables where they are missing. Call it before using `Sqlite`.
+/// Creates the folder, file and tables where they are missing, and marks the file as a tracker's.
+/// A database of another program or of a newer tracker is refused and left as it is.
+/// Call it before using `Sqlite`.
 pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
     make_folder(path)?
+    check_owner(path)?
     // The file remembers WAL mode, so later connections use it too.
-    let db = open_with(path, "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?
+    let db = open_with(path, "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE", .Write)?
     defer bsqlite.Database.close(move db)
+    // Again, now that no other tracker can change the file meanwhile.
+    let version = tracker_version(mut db)?
     let _ = change(mut db, BOARD_TABLE, [])?
     let _ = change(mut db, TASKS_TABLE, [])?
     let board = core.default_board()
     let _ = change(mut db, "INSERT OR IGNORE INTO board (id, version, columns) VALUES (1, ?, ?)", [
         int(board.version), json(board.columns),
     ])?
+    if version != FILE_VERSION { let _ = change(mut db, "PRAGMA user_version = $FILE_VERSION", [])? }
     commit(mut db)?
+}
+
+/// Refuses a file that `prepare` must not change. It opens the file read-only, because even closing
+/// a writable connection can change it.
+priv fn check_owner(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    if is_missing_or_empty(path) { return }
+    // The query makes the connection keep seeing the file as it is now.
+    let db = open_with(path, "BEGIN; SELECT count(*) FROM sqlite_schema", .Read)?
+    defer bsqlite.Database.close(move db)
+    let _ = tracker_version(mut db)?
+}
+
+priv fn is_missing_or_empty(path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(found) => found.len == 0,
+        .Err(e) => e.kind is .NotFound,
+    }
+}
+
+/// The version of a tracker's file: 0 for a new one or one from before files were marked. Fails for
+/// any other file.
+priv fn tracker_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { api.Error } {
+    let found = query(mut db, "PRAGMA user_version", [])?
+    let version = if found.cell(0, 0) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 }
+    let is_known = version == 0 || version == FILE_VERSION
+    let is_empty = query(mut db, "SELECT name FROM sqlite_schema LIMIT 1", [])?.is_empty()
+    if is_empty && is_known { return version }
+
+    let board = column_names(query(mut db, "PRAGMA table_info(board)", [])?)
+    let tasks = column_names(query(mut db, "PRAGMA table_info(tasks)", [])?)
+    if !is_known && !board.is_empty() && !tasks.is_empty() {
+        fail api.Error.Unavailable { reason: "The file was made by a newer version of the tracker" }
+    }
+    if board != BOARD_COLUMNS || tasks != TASKS_COLUMNS {
+        fail api.Error.Unavailable { reason: "The file is a database of another program" }
+    }
+    version
+}
+
+/// The names in the answer to `PRAGMA table_info`, joined by spaces. A missing table gives "".
+priv fn column_names(info: bsqlite.RowSet) -> str {
+    let names: Vec<str> = []
+    for i in 0..info.len() {
+        if info.cell(i, 1) is .Some(cell) { names.push((cell.as_str() ?? "").clone()) }
+    }
+    std.text.join(names, " ")
 }
 
 /// Creates the folder of the file at `path`. `bsqlite` would too, but it doesn't say why it failed.
@@ -34,6 +86,10 @@ priv fn folder_problem(kind: std.sys.IoKind) -> str {
         _ => "unexpected error",
     }
 }
+
+priv const FILE_VERSION: i64 = 1 // raise it when the tables change, so that older trackers refuse the file
+priv const BOARD_COLUMNS: str = "id version columns"
+priv const TASKS_COLUMNS: str = "id summary description column_id version created_at updated_at"
 
 // One row. The columns are JSON because they are always read and replaced together.
 priv const BOARD_TABLE: str = "CREATE TABLE IF NOT EXISTS board (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, columns TEXT NOT NULL)"

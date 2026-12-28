@@ -32,7 +32,7 @@ struct SetupScreen {
 fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
     SetupScreen {
         original: board.clone(),
-        task_columns: tasks.map { task => task.column.clone() },
+        task_columns: setup_task_columns(tasks),
         draft: SetupDraft.new(board.columns),
         selected: 0,
         target: 0,
@@ -45,6 +45,11 @@ fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
         opened_by: 0,
     }
 }
+
+/// Replaces the tasks that are counted before a column is removed. Everything else stays.
+fn SetupScreen.set_tasks(mut s: SetupScreen, tasks: Vec<core.Task>) { s.task_columns = setup_task_columns(tasks) }
+
+priv fn setup_task_columns(tasks: Vec<core.Task>) -> Vec<str> { tasks.map { task => task.column.clone() } }
 
 /// Shows `text` until the next key.
 fn SetupScreen.set_message(mut s: SetupScreen, text: str) {
@@ -87,7 +92,7 @@ pub fn SetupScreen.paste(mut s: SetupScreen, text: str) -> SetupAction {
     if s.mode != .Adding && s.mode != .Renaming { return .None }
     s.message = ""
     // Terminals may paste a line break as a bare CR, which cleaning would drop.
-    let _ = s.name.insert(setup_clean(text.replace("\r\n", "\n").replace("\r", "\n")))
+    let _ = s.name.insert(board_line(text.replace("\r\n", "\n").replace("\r", "\n")))
     .Redraw
 }
 
@@ -193,7 +198,7 @@ priv fn setup_remove_selected(mut s: SetupScreen) -> SetupAction {
 priv fn setup_open_name(mut s: SetupScreen, renaming: bool) -> SetupAction {
     if renaming {
         let .Some(column) = s.draft.columns.get_cloned(s.selected) else { return .None }
-        s.name.set_text(setup_clean(column.name))
+        s.name.set_text(board_line(column.name))
         s.mode = .Renaming
     } else {
         s.name.clear()
@@ -304,7 +309,7 @@ fn draw_setup<Msg>(s: SetupScreen, width: u16, height: u16, mut v: tui.View<Msg>
     let inner = width - margin.to_u16()
     let cells = inner.to_u64()
 
-    let message = setup_clean(setup_notice(s))
+    let message = board_line(setup_notice(s))
     let keys = setup_key_rows(s.mode, cells, 6)
     let rows = setup_share_rows(
         height,
@@ -371,7 +376,7 @@ priv fn setup_draw_panes<Msg>(s: SetupScreen, inner: u16, header: u16, list: u16
 
 priv fn setup_left_width(d: SetupDraft, inner: u16, method: ui.tokens.WidthMethod) -> u16 {
     let longest = 0u64
-    for column in d.columns { longest = std.num.max(longest, ui.tokens.str_width_with(setup_clean(column.name), method)) }
+    for column in d.columns { longest = std.num.max(longest, ui.tokens.str_width_with(board_line(column.name), method)) }
     let wanted = longest + "${d.columns.len()}".len() + 5
     std.num.clamp(wanted, 19, inner.to_u64() / 2).to_u16()
 }
@@ -389,7 +394,7 @@ priv fn setup_draw_columns<Msg>(s: SetupScreen, width: u16, header: u16, list: u
             let number = "${i + 1}"
             let pad = " ".repeat(digits - number.len())
             let marker = if i == s.selected { ">" } else { " " }
-            let line = "$marker $pad$number ${setup_clean(s.draft.columns[i].name)}"
+            let line = "$marker $pad$number ${board_line(s.draft.columns[i].name)}"
             setup_draw_row(line, width, i == s.selected, s.side == .Columns, mut v)
         }
     }

@@ -2,7 +2,7 @@ namespace board
 
 @derive(Eq, Show)
 pub enum EditOutcome {
-    Unchanged,
+    Unchanged { quick: bool }, // `quick`: the editor returned so soon that it may not have waited
     Edited { draft: core.TaskDraft, path: str },
     Failed { reason: str, path: str }, // `path` is empty unless the edited file was kept
 }
@@ -17,12 +17,13 @@ pub fn editor_command(visual: Option<str>, editor: Option<str>) -> Vec<str> {
 }
 
 /// Opens `initial` in the user's editor and waits until it closes. An edited file stays on disk
-/// until `discard_edit`, so nothing typed is lost when saving the task fails.
+/// until `discard_edit`, so nothing typed is lost when saving the task fails. `took_long`
+/// is asked right after the editor returns.
 ///
 /// Call it with no terminal session open: it ignores SIGINT while the editor runs and then restores
 /// the handling it found, which would undo a change that a session makes or ends meanwhile. A caller
 /// that already ignores SIGINT keeps ignoring it.
-pub fn edit_in_editor(initial: core.TaskDraft) -> EditOutcome
+pub fn edit_in_editor(initial: core.TaskDraft, took_long: || -> bool) -> EditOutcome
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } {
     let original = core.format_task_file(initial)
     let path = try { editor_create_file(original)? } catch {
@@ -32,6 +33,7 @@ pub fn edit_in_editor(initial: core.TaskDraft) -> EditOutcome
 
     let command = editor_command(std.sys.Env.var("VISUAL"), std.sys.Env.var("EDITOR"))
     let problem = editor_run_program(command, path)
+    let unchanged = EditOutcome.Unchanged { quick: !took_long() }
     let edited = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => {
             let kept = if kind is .NotFound { "" } else { path }
@@ -39,12 +41,24 @@ pub fn edit_in_editor(initial: core.TaskDraft) -> EditOutcome
         },
     }
 
-    if edited == std.bytes.of_str(original) {
+    if editor_is_same(edited, std.bytes.of_str(original)) {
         discard_edit(path)
-        return if problem is .Some(reason) { editor_failed(reason, "") } else { .Unchanged }
+        return if problem is .Some(reason) { editor_failed(reason, "") } else { unchanged }
     }
     if problem is .Some(reason) { return editor_failed(reason, path) }
-    editor_read_draft(move edited, path)
+    editor_read_draft(move edited, path) ?? {
+        discard_edit(path)
+        unchanged
+    }
+}
+
+/// Whether `edited` is `original`, apart from one newline at the end that many editors add.
+priv fn editor_is_same(edited: [u8], original: [u8]) -> bool {
+    edited == original || editor_adds_newline(edited, original) || editor_adds_newline(original, edited)
+}
+
+priv fn editor_adds_newline(longer: [u8], shorter: [u8]) -> bool {
+    longer.len() == shorter.len() + 1 && longer[shorter.len()] == '\n' && longer[0..shorter.len()] == shorter
 }
 
 /// Deletes the file of an edit once its text is saved.
@@ -54,19 +68,17 @@ priv fn editor_failed(reason: str, path: str) -> EditOutcome {
     .Failed { reason: reason.clone(), path: path.clone() }
 }
 
-priv fn editor_read_draft(move edited: Vec<u8>, path: str) -> EditOutcome needs { std.sys.Fs } {
+/// What the edited text means, or `.None` when it is blank.
+priv fn editor_read_draft(move edited: Vec<u8>, path: str) -> Option<EditOutcome> {
     let parsed = try {
         let text = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move edited))?
         core.parse_task_file(text)?
     } catch {
-        std.Malformed { .. } => return editor_failed("The file isn't valid UTF-8", path),
-        core.Invalid { reason } => return editor_failed(reason, path),
+        std.Malformed { .. } => return .Some(editor_failed("The file isn't valid UTF-8", path)),
+        core.Invalid { reason } => return .Some(editor_failed(reason, path)),
     }
-    let .Some(draft) = parsed else {
-        discard_edit(path)
-        return .Unchanged
-    }
-    .Edited { draft, path: path.clone() }
+    let .Some(draft) = parsed else { return .None }
+    .Some(.Edited { draft, path: path.clone() })
 }
 
 /// Writes `text` to a new file only its owner can read, under a name others can't guess.

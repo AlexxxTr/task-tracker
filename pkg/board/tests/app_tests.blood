@@ -28,16 +28,16 @@ priv fn app_type(mut a: App, keys: str) -> tui.Action needs { api.TrackerApi } {
     last
 }
 
-priv fn app_drawn(mut a: App) -> tui.TestApp<AppMsg> {
+priv fn app_drawn(mut a: App) -> tui.TestApp<AppMsg> needs { std.sys.Fs } {
     let screen = tui.TestApp.new<AppMsg>(100, 24)
     let _ = screen.draw { mut v => a.draw(mut v) }
     screen
 }
 
-priv fn app_shows(mut a: App, text: str) -> bool { app_drawn(mut a).contains(text) }
+priv fn app_shows(mut a: App, text: str) -> bool needs { std.sys.Fs } { app_drawn(mut a).contains(text) }
 
 /// The screen as one line, so that wrapped messages read as written.
-priv fn app_words(mut a: App) -> str {
+priv fn app_words(mut a: App) -> str needs { std.sys.Fs } {
     let words: Vec<str> = []
     for line in app_drawn(mut a).text().lines() { words.push(line.trim()) }
     std.text.join(words, " ")
@@ -143,10 +143,20 @@ test "an unchanged edit changes nothing" {
             let task = api.TrackerApi.create_task(app_test_draft("Same"))?
             let a = App.open("")
             let edit = app_begin_edit(mut a, "e")
-            a.finish_edit(edit, .Unchanged)
+            a.finish_edit(edit, .Unchanged { quick: false })
+            assert app_words(mut a).contains("Nothing changed.") && !app_words(mut a).contains("--wait")
             let create = app_begin_edit(mut a, "o")
-            a.finish_edit(create, .Unchanged)
-            assert api.TrackerApi.list_tasks()? == [task]
+            a.finish_edit(create, .Unchanged { quick: true })
+            let advice = "If your editor opens its own window, it may need an option such as --wait."
+            assert app_words(mut a).contains("Nothing changed. $advice")
+            assert api.TrackerApi.list_tasks()? == [task.clone()]
+
+            // What happened to the task meanwhile matters more.
+            app_type(mut a, "\n")
+            let last = app_begin_edit(mut a, "e")
+            api.TrackerApi.delete_task(task.id)?
+            a.finish_edit(last, .Unchanged { quick: true })
+            assert app_shows(mut a, "\"Same\" was deleted")
         }
     }
 }
@@ -251,6 +261,32 @@ test "a column that gained a task can't be removed, and the draft stays" {
     }
 }
 
+test "setup counts tasks that came or went while it is open, and keeps what was being done" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            app_type(mut a, ":board\njoNew\nkoHalf")
+            let task = api.TrackerApi.create_task(app_test_draft("Late"))?
+            let _ = api.TrackerApi.move_task(task.id, core.MoveTo { column: "doing" })?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "New column: Half")
+            app_type(mut a, " way\n")
+            assert app_shows(mut a, "> 3 Half way") && app_shows(mut a, "4 New")
+
+            app_type(mut a, "kdd")
+            assert app_shows(mut a, "\"Doing\" has 1 task. Move or delete it first.")
+            api.TrackerApi.delete_task(task.id)?
+            a.on_message(.Changed)
+            app_type(mut a, "dd")
+            assert app_shows(mut a, "> 2 Half way") && !app_shows(mut a, "Doing")
+        }
+    }
+}
+
 test "a board changed elsewhere refuses the draft, keeps it and says how to go on" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-app")?
@@ -343,7 +379,8 @@ test "a task deleted while it was edited keeps the text" {
 
             // Another edit doesn't hide where the text is.
             let create = app_begin_edit(mut a, "o")
-            a.finish_edit(create, .Unchanged)
+            a.finish_edit(create, .Unchanged { quick: false })
+            app_type(mut a, "j")
             assert app_shows(mut a, "Unsaved text: $file")
         }
     }
@@ -356,23 +393,55 @@ test "an edit that failed shows the reason and the kept file" {
         let path = dir.join("tracker.db")?
         store.prepare(path)?
         provide { store.Sqlite(path) } {
+            let kept = app_edited_file(dir, "kept.md")?
+            let second = app_edited_file(dir, "second.md")?
             let a = App.open("")
             let edit = app_begin_edit(mut a, "o")
-            a.finish_edit(edit, .Failed { reason: "The first line must be the summary", path: "/tmp/kept.md" })
+            a.finish_edit(edit, .Failed { reason: "The first line must be the summary", path: kept.clone() })
             let words = app_words(mut a)
-            assert words.contains("The first line must be the summary") && words.contains("/tmp/kept.md")
+            assert words.contains("The first line must be the summary") && words.contains(kept)
 
             let other = app_begin_edit(mut a, "o")
             a.finish_edit(other, .Failed { reason: "Can't start nvim", path: "" })
             assert app_shows(mut a, "Can't start nvim")
             app_type(mut a, "j")
-            assert app_shows(mut a, "Unsaved text: /tmp/kept.md")
+            assert app_shows(mut a, "Unsaved text: $kept")
             let third = app_begin_edit(mut a, "o")
-            a.finish_edit(third, .Failed { reason: "Bad", path: "/tmp/second.md" })
+            a.finish_edit(third, .Failed { reason: "Bad", path: second.clone() })
             app_type(mut a, "j")
-            assert app_shows(mut a, "Unsaved text: /tmp/second.md (+1 more)")
-            assert a.unsaved_files() == ["/tmp/kept.md", "/tmp/second.md"]
+            assert app_words(mut a).contains("Unsaved text: $second (+")
+            assert a.unsaved_files() == [kept, second]
         }
+    }
+}
+
+/// The machine's files, except that no file can be looked at.
+priv layer AppHiddenFiles: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}
+
+test "a kept file is no longer reported once it is certain that it's gone" {
+    provide { std.sys.Host, AppBrokenTracker } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let a = App.open("API :8080")
+        let kept = app_edited_file(dir, "kept.md")?
+        let gone = app_edited_file(dir, "gone.md")?
+        for path in [kept.clone(), gone.clone()] {
+            let edit = app_begin_edit(mut a, "o")
+            a.finish_edit(edit, .Failed { reason: "Bad", path: path.clone() })
+        }
+        app_type(mut a, "j")
+        std.sys.Fs.remove(gone)?
+        provide { AppHiddenFiles } {
+            assert app_words(mut a).contains("Unsaved text: $gone (+")
+            assert a.unsaved_files() == [kept.clone(), gone.clone()]
+        }
+        assert app_shows(mut a, "Unsaved text: $kept") && !app_shows(mut a, "more)")
+        std.sys.Fs.remove(kept)?
+        assert a.unsaved_files().is_empty()
+        assert !app_shows(mut a, "Unsaved text")
     }
 }
 
@@ -650,5 +719,22 @@ test "the watcher announces changes until it is cancelled" {
                 let _ = inbox.recv()?
             }
         }
+    }
+}
+
+/// Edits with `sleep` as the editor, which leaves the file alone.
+priv fn app_sleeping_edit(folder: str, seconds: str) -> EditOutcome
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("VISUAL", "/bin/sh -c 'sleep $seconds'"), ("TMPDIR", folder.clone())])?
+    provide { std.sys.Env.Fixed(move env) } { app_edit_timed(app_test_draft("Same")) }
+}
+
+@timeout(ms: 20000)
+test "an editor that is open for more than a second isn't quick" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        assert app_sleeping_edit(dir.path(), "0")? == .Unchanged { quick: true }
+        assert app_sleeping_edit(dir.path(), "1.3")? == .Unchanged { quick: false }
     }
 }

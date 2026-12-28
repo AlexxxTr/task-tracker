@@ -102,7 +102,7 @@ test "a refused request changes nothing and says why" {
         let draft = core.TaskDraft { summary: "Planted", description: "" }
         let answer = http.call_req(http.TestReq.post("/tasks").json(draft).header("Origin", "https://evil.com"))
         assert answer.status == 403
-        assert answer.body_text()? == r#"{"error":"Only this computer may use this API"}"#
+        assert answer.body_text()? == r#"{"error":"Only this computer may use this API","code":"forbidden"}"#
         assert TrackerApi.list_tasks()?.is_empty()
     }
 }

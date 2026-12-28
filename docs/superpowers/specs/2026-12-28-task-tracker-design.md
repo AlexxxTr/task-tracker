@@ -154,6 +154,11 @@ JSON on `127.0.0.1` only.
 `PUT /board` replaces the current `/columns` and `/columns/add` routes. Errors: 404 unknown task,
 409 refused move, conflict or column in use, 422 invalid content, 503 storage unavailable.
 
+An error body is `{"error": "<reason>", "code": "<code>"}`. The reason is for people; the code is
+stable: `not_found`, `move_refused`, `conflict`, `column_in_use`, `invalid`, `unavailable`, or
+`forbidden` for the refusals (403) below. An error that the HTTP package makes itself gets
+`not_found` for 404, `unavailable` from 500 up, and `invalid` otherwise.
+
 There is no login, so requests with a non-local `Host` or a foreign `Origin` are refused **(call)**.
 Otherwise a web page open in your browser could reach the API.
 

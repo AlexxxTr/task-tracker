@@ -70,56 +70,67 @@ test "raw requests give each operation's status and JSON" {
 }
 
 test "NotFound gives 404" {
-    check_refusal(Error.NotFound, 404, r#"{"error":"There is no such task"}"#)?
+    check_refusal(Error.NotFound, 404, r#"{"error":"There is no such task","code":"not_found"}"#)?
 }
 
 test "MoveRefused gives 409 with its reason" {
-    check_refusal(Error.MoveRefused { reason: "Todo can't move to \"Done\"" }, 409, r#"{"error":"Todo can't move to \"Done\""}"#)?
+    check_refusal(Error.MoveRefused { reason: "Todo can't move to \"Done\"" }, 409, r#"{"error":"Todo can't move to \"Done\"","code":"move_refused"}"#)?
 }
 
 test "Conflict gives 409" {
-    check_refusal(Error.Conflict, 409, r#"{"error":"It changed meanwhile; read it again"}"#)?
+    check_refusal(Error.Conflict, 409, r#"{"error":"It changed meanwhile; read it again","code":"conflict"}"#)?
 }
 
 test "ColumnInUse gives 409 and names the column" {
-    check_refusal(Error.ColumnInUse { name: "Doing" }, 409, r#"{"error":"Column Doing still has tasks"}"#)?
+    check_refusal(Error.ColumnInUse { name: "Doing" }, 409, r#"{"error":"Column Doing still has tasks","code":"column_in_use"}"#)?
 }
 
 test "Invalid gives 422 with its reason" {
-    check_refusal(Error.Invalid { reason: "The summary can't be empty" }, 422, r#"{"error":"The summary can't be empty"}"#)?
+    check_refusal(Error.Invalid { reason: "The summary can't be empty" }, 422, r#"{"error":"The summary can't be empty","code":"invalid"}"#)?
 }
 
 test "Unavailable gives 503 with its reason" {
-    check_refusal(Error.Unavailable { reason: "The database is locked" }, 503, r#"{"error":"The database is locked"}"#)?
+    check_refusal(Error.Unavailable { reason: "The database is locked" }, 503, r#"{"error":"The database is locked","code":"unavailable"}"#)?
 }
 
 test "an Unavailable reason that holds a file path isn't sent" {
     let error = Error.Unavailable { reason: "can't open /home/ada/tracker.db" }
-    check_refusal(move error, 503, r#"{"error":"The storage is unavailable"}"#)?
+    check_refusal(move error, 503, r#"{"error":"The storage is unavailable","code":"unavailable"}"#)?
 }
 
 test "a bad request gives a 4xx with a JSON reason" {
     provide { FakeTracker, JsonErrors, LocalOnly } {
-        for (request, status) in [
-            (http.TestReq.post("/tasks").body_json("{"), 422u16),
-            (http.TestReq.post("/tasks"), 422),
-            (http.TestReq.post("/tasks").body_bytes(b"\xff\xfe"), 422),
-            (http.TestReq.post("/tasks").body_json(r#"{"summary":"a"}"#), 422),
-            (http.TestReq.post("/tasks").body_json(r#"{"summary":1,"description":""}"#), 422),
-            (http.TestReq.put("/tasks/1").body_json(r#"{"version":-1,"summary":"a","description":""}"#), 422),
-            (http.TestReq.put("/tasks/1").body_json(r#"{"version":18446744073709551616,"summary":"a","description":""}"#), 422),
-            (http.TestReq.get("/tasks/one"), 404),
-            (http.TestReq.get("/tasks/-1"), 404),
-            (http.TestReq.get("/tasks/18446744073709551616"), 404),
-            (http.TestReq.delete("/tasks/%ff"), 400),
-            (http.TestReq.get("/nope"), 404),
-            (http.TestReq.patch("/board"), 405),
+        for (request, status, code) in [
+            (http.TestReq.post("/tasks").body_json("{"), 422u16, "invalid"),
+            (http.TestReq.post("/tasks"), 422, "invalid"),
+            (http.TestReq.post("/tasks").body_bytes(b"\xff\xfe"), 422, "invalid"),
+            (http.TestReq.post("/tasks").body_json(r#"{"summary":"a"}"#), 422, "invalid"),
+            (http.TestReq.post("/tasks").body_json(r#"{"summary":1,"description":""}"#), 422, "invalid"),
+            (http.TestReq.put("/tasks/1").body_json(r#"{"version":-1,"summary":"a","description":""}"#), 422, "invalid"),
+            (http.TestReq.put("/tasks/1").body_json(r#"{"version":18446744073709551616,"summary":"a","description":""}"#), 422, "invalid"),
+            (http.TestReq.get("/tasks/one"), 404, "not_found"),
+            (http.TestReq.get("/tasks/-1"), 404, "not_found"),
+            (http.TestReq.get("/tasks/18446744073709551616"), 404, "not_found"),
+            (http.TestReq.delete("/tasks/%ff"), 400, "invalid"),
+            (http.TestReq.get("/nope"), 404, "not_found"),
+            (http.TestReq.patch("/board"), 405, "invalid"),
         ] {
             let label = "${request.req_method()} ${request.req_target()}"
             let answer = http.call_req(request)
             std.test.assert_eq(label, answer.status, status)
-            assert !answer.json<ErrorBody>()?.error.is_empty()
+            let body = answer.json<ErrorBody>()?
+            assert !body.error.is_empty()
+            std.test.assert_eq(label, body.code, code)
         }
+    }
+}
+
+test "an answer that the tracker had no part in gets its code from the status" {
+    for (status, code) in [
+        (400u16, "invalid"), (403, "forbidden"), (404, "not_found"), (405, "invalid"), (413, "invalid"), (500, "unavailable"),
+        (503, "unavailable"),
+    ] {
+        std.test.assert_eq("$status", status_code(status), code)
     }
 }
 

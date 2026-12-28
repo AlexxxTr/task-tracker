@@ -13,7 +13,7 @@ fn SetupDraft.new(columns: Vec<core.Column>) -> SetupDraft {
 
 /// The columns' names, cleaned, with their number before a name that occurs more than once.
 fn SetupDraft.labels(d: SetupDraft) -> Vec<str> {
-    let names = d.columns.map { column => setup_clean(column.name) }
+    let names = d.columns.map { column => board_line(column.name) }
     let labels: Vec<str> = []
     for i in 0..names.len() {
         let same = names.filter { name => name == names[i] }.len()
@@ -81,15 +81,8 @@ fn SetupDraft.can_enter(d: SetupDraft, at: u64) -> bool {
     d.columns.any { column => column.next.contains(d.columns[at].id) }
 }
 
-/// Untrusted text on one line, without anything a terminal could act on.
-priv fn setup_clean(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    terminal.push_sanitized(mut out, text, false)
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
 priv fn setup_checked_name(name: str) -> str fails { core.Invalid } {
-    let clean = setup_clean(name).trim()
+    let clean = board_line(name).trim()
     for c: u32 in clean.chars() {
         if ui.tokens.scalar_width(c) > 0 && !std.text.is_whitespace(std.text.Char(c)) { return clean }
     }

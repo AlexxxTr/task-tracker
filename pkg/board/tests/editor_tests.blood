@@ -6,17 +6,17 @@ fn editor_draft() -> core.TaskDraft {
 
 /// Runs `edit_in_editor` with a shell script as the editor. The script gets the file as `$1`.
 /// Temporary files go in `$root/my files`.
-fn editor_run(root: str, script: str) -> EditOutcome
+fn editor_run(root: str, script: str, took_long: bool = true) -> EditOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("$root/editor.sh", script)?
-    editor_run_command(root, "/bin/sh '$root/editor.sh'")?
+    editor_run_command(root, "/bin/sh '$root/editor.sh'", took_long)?
 }
 
-fn editor_run_command(root: str, command: str) -> EditOutcome
+fn editor_run_command(root: str, command: str, took_long: bool = true) -> EditOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all("$root/my files")?
     let env = std.sys.EnvMap.from([("VISUAL", command.clone()), ("TMPDIR", "$root/my files")])?
-    provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft()) }
+    provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft(), { => took_long }) }
 }
 
 fn editor_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -97,7 +97,7 @@ test "the editor gets the draft in a private markdown file, as its only argument
             cp "$1" "$here/content"
             ls -l "$1" | cut -c1-10 > "$here/mode"
         "#
-        assert editor_run(root, script)? == .Unchanged
+        assert editor_run(root, script)? is .Unchanged { .. }
         let arguments = std.sys.Fs.read_text("$root/arguments")?
         assert arguments.starts_with("1|$root/my files/")
         assert arguments.ends_with(".md")
@@ -111,8 +111,39 @@ test "an unchanged, emptied or blank file changes nothing and is removed" {
         let dir = std.r#test.TempDir.with_prefix("editor")?
         defer std.r#test.TempDir.close_quiet(move dir)
         for script in ["exit 0", r#": > "$1""#, r#"printf ' \r\n\t\n\n' > "$1""#] {
-            assert editor_run(dir.path(), script)? == .Unchanged
+            assert editor_run(dir.path(), script)? is .Unchanged { .. }
             assert editor_files(dir.path())?.is_empty()
+        }
+    }
+}
+
+test "a file that gained or lost only its last newline is unchanged" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for script in [r#"printf '
+' >> "$1""#, r#"printf 'Fix login
+
+Steps:
+- one' > "$1""#] {
+            assert editor_run(dir.path(), script)? is .Unchanged { .. }
+            assert editor_files(dir.path())?.is_empty()
+        }
+        assert editor_edited(editor_run(dir.path(), r#"printf '
+
+' >> "$1""#)?)
+            == .Some(core.TaskDraft { summary: "Fix login", description: "Steps:\n- one\n\n\n" })
+    }
+}
+
+test "an unchanged edit tells whether the editor was quick" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for script in ["exit 0", r#": > "$1""#] {
+            for took_long in [false, true] {
+                assert editor_run(dir.path(), script, took_long)? == .Unchanged { quick: !took_long }
+            }
         }
     }
 }
@@ -193,7 +224,7 @@ test "a file the editor deleted is reported without a path" {
 test "a temporary folder that can't be written to is reported" {
     provide { std.sys.Host, std.sys.ProcSys } {
         let env = std.sys.EnvMap.from([("VISUAL", "true"), ("TMPDIR", "/no/such/folder")])?
-        let outcome = provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft()) }
+        let outcome = provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft(), { => true }) }
         assert outcome == .Failed { reason: "Can't create the file to edit: No such file or directory", path: "" }
     }
 }
@@ -225,7 +256,7 @@ test "Ctrl-C while the editor is open doesn't end the caller" {
             // Like the HTTP server: a second thread that could receive the signal.
             let background = fork { started.notify_all(); finished.wait_timeout(30_000_000_000) }
             assert started.wait_timeout(5_000_000_000)
-            let ran = editor_run(dir.path(), script) ?? .Unchanged
+            let ran = editor_run(dir.path(), script) ?? .Unchanged { quick: false }
             finished.notify_all()
             let _ = std.tasks.Task.join_ok(move background)
             ran

@@ -1,7 +1,8 @@
 namespace api
 
+/// `error` is for people and may be reworded; programs go by `code`, which stays the same.
 @derive(std.Json)
-priv struct ErrorBody { error: str }
+priv struct ErrorBody { error: str, code: str }
 
 /// Serves the tracker on `listener` until the task scope around it is cancelled.
 pub fn serve(listener: std.os.Fd)
@@ -35,26 +36,37 @@ priv fn route_error(conflict: http.RouteConflict) -> std.sys.IoError {
     std.sys.io(.Invalid, "API routes: $conflict")
 }
 
-/// The generated app, with every error answered as `{"error": "<reason>"}`. On its own that app
-/// answers a failed call with only the status text.
+/// The generated app, with every error answered as an [[ErrorBody]]. On its own that app answers a
+/// failed call with only the status text.
 priv layer JsonErrors: http.App needs { TrackerApi } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = TrackerApi.Http.Routes.register(mut b, 0)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let refusal = std.sync.Mutex.new<Option<str>>(.None)
+        let refusal = std.sync.Mutex.new<Option<ErrorBody>>(.None)
         let answer = provide { NotingRefusal(refusal), TrackerApi.Http.App } { http.App.handle(mut req) }
-        let reason = std.sync.Mutex.into_inner(move refusal)
+        let body = std.sync.Mutex.into_inner(move refusal)
         if answer.status < 400 { return answer }
-        let refused = error_response(answer.status, reason ?? request_problem(answer))
+        let refused = if body is .Some(b) { http.Response.json(answer.status, b) } else {
+            error_response(answer.status, request_problem(answer))
+        }
         refused.headers = answer.headers
         refused
     }
 }
 
 priv fn error_response(status: u16, reason: str) -> http.Response {
-    http.Response.json(status, ErrorBody { error: reason.clone() })
+    http.Response.json(status, ErrorBody { error: reason.clone(), code: status_code(status) })
+}
+
+/// The code for a refusal that didn't come from the tracker itself.
+priv fn status_code(status: u16) -> str {
+    match status {
+        403 => "forbidden",
+        404 => "not_found",
+        _ => if status >= 500 { "unavailable" } else { "invalid" },
+    }
 }
 
 /// Why the generated app itself refused a request: what is wrong with its JSON, or the status text.
@@ -65,8 +77,8 @@ priv fn request_problem(answer: http.Response) -> str {
     http.reason(answer.status)
 }
 
-/// Passes every call on and keeps the reason of a failed one in `refusal`, which belongs to one request.
-priv layer NotingRefusal(refusal: view std.sync.Mutex<Option<str>>): TrackerApi needs { TrackerApi } {
+/// Passes every call on and keeps what to answer for a failed one in `refusal`, which belongs to one request.
+priv layer NotingRefusal(refusal: view std.sync.Mutex<Option<ErrorBody>>): TrackerApi needs { TrackerApi } {
     fn list_tasks() -> Vec<core.Task> fails { Error } { noted(refusal, try TrackerApi.list_tasks())? }
     fn get_task(id: u64) -> core.Task fails { Error } { noted(refusal, try TrackerApi.get_task(id))? }
     fn create_task(draft: core.TaskDraft) -> core.Task fails { Error } {
@@ -85,11 +97,11 @@ priv layer NotingRefusal(refusal: view std.sync.Mutex<Option<str>>): TrackerApi 
     }
 }
 
-priv fn noted<T>(refusal: std.sync.Mutex<Option<str>>, move result: Result<T, Error>) -> T fails { Error } {
+priv fn noted<T>(refusal: std.sync.Mutex<Option<ErrorBody>>, move result: Result<T, Error>) -> T fails { Error } {
     match move result {
         .Ok(value) => value,
         .Err(error) => {
-            refusal.with { mut r => r = .Some(public_reason(error)) }
+            refusal.with { mut r => r = .Some(ErrorBody { error: public_reason(error), code: error_code(error) }) }
             fail error
         },
     }
@@ -102,6 +114,17 @@ priv fn public_reason(error: Error) -> str {
         Error.ColumnInUse { name } => "Column $name still has tasks",
         Error.MoveRefused { reason } | Error.Invalid { reason } => reason.clone(),
         Error.Unavailable { reason } => if names_a_path(reason) { "The storage is unavailable" } else { reason.clone() },
+    }
+}
+
+priv fn error_code(error: Error) -> str {
+    match error {
+        Error.NotFound => "not_found",
+        Error.Conflict => "conflict",
+        Error.ColumnInUse { .. } => "column_in_use",
+        Error.MoveRefused { .. } => "move_refused",
+        Error.Invalid { .. } => "invalid",
+        Error.Unavailable { .. } => "unavailable",
     }
 }
 

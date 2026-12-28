@@ -86,7 +86,8 @@ fn App.on_message(mut a: App, msg: AppMsg) -> tui.Action needs { api.TrackerApi 
     .Redraw
 }
 
-fn App.draw(mut a: App, mut v: tui.View<AppMsg>) {
+fn App.draw(mut a: App, mut v: tui.View<AppMsg>) needs { std.sys.Fs } {
+    app_drop_missing(mut a)
     let width = v.cols
     let height = v.rows
     match move std.mem.replace(mut a.screen, AppScreen.Board) {
@@ -109,12 +110,25 @@ fn App.draw(mut a: App, mut v: tui.View<AppMsg>) {
 fn App.take_edit(mut a: App) -> Option<AppEdit> { std.mem.replace(mut a.edit, .None) }
 
 /// The files with text that was never saved, oldest first.
-fn App.unsaved_files(a: App) -> Vec<str> { a.kept.clone() }
+fn App.unsaved_files(mut a: App) -> Vec<str> needs { std.sys.Fs } {
+    app_drop_missing(mut a)
+    a.kept.clone()
+}
+
+/// Forgets the kept files that no longer exist. One that can't be looked at stays: it may still be there.
+priv fn app_drop_missing(mut a: App) needs { std.sys.Fs } {
+    a.kept.retain { path => !((try std.sys.Fs.stat(path)) is .Err(e) && e.kind is .NotFound) }
+}
 
 /// Saves what came out of the editor. The file is deleted only after its text is stored.
 fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.TrackerApi, std.sys.Fs } {
     match outcome {
-        .Unchanged => a.reload(),
+        .Unchanged { quick } => {
+            let advice = if quick { " If your editor opens its own window, it may need an option such as --wait." } else { "" }
+            app_tell(mut a, "Nothing changed.$advice")
+            // Last, because what it may have to say matters more.
+            a.reload()
+        },
         .Failed { reason, path } => {
             a.reload()
             app_refuse_edit(mut a, reason, path)
@@ -134,13 +148,14 @@ fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.
     }
 }
 
-/// Reads the newest data into every screen, except for the draft on the setup screen.
+/// Reads the newest data into every screen. The setup screen keeps its draft and only counts the tasks again.
 priv fn App.reload(mut a: App) needs { api.TrackerApi } {
     let data = match move (try app_read()) {
         .Ok(data) => data,
         .Err(error) => return app_tell(mut a, error_text(error)),
     }
     a.board.refresh(data.board, data.tasks)
+    app_refresh_setup(mut a, data.tasks)
     if a.screen is .Task(view) {
         let old = view.task.clone()
         let found = data.tasks.find_index { task => task.id == old.id }
@@ -150,6 +165,17 @@ priv fn App.reload(mut a: App) needs { api.TrackerApi } {
             a.screen = .Board
             app_tell(mut a, "\"${old.summary}\" was deleted")
         }
+    }
+}
+
+/// Lets an open setup screen count the newest tasks.
+priv fn app_refresh_setup(mut a: App, tasks: Vec<core.Task>) {
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Setup(view) => {
+            view.set_tasks(tasks)
+            a.screen = .Setup(view)
+        },
+        other => { a.screen = other },
     }
 }
 
@@ -328,6 +354,7 @@ fn AppSeen.is_new(mut s: AppSeen, move now: Result<AppData, api.Error>) -> bool 
 }
 
 priv const APP_WATCH_EVERY_MS: i64 = 1000
+priv const APP_QUICK_EDIT_MS: i64 = 1000
 
 /// Checks the stored data and `status` once a second for changes until its scope is cancelled. It
 /// sends no data: what it read may be older than a change made on screen meanwhile, so the terminal
@@ -391,12 +418,25 @@ pub fn run(api_status: view std.sync.Mutex<str>, report: |Vec<str>| -> ()) -> bo
             )
             if status != 0 { break false }
             let .Some(edit) = app.take_edit() else { break true }
-            let outcome = edit_in_editor(edit.draft)
+            let outcome = app_edit_timed(edit.draft)
             app.finish_edit(edit, outcome)
         }
     }
     report(app.unsaved_files())
     terminal_worked
+}
+
+/// Runs the editor beside a timer that tells whether it returned within a second.
+priv fn app_edit_timed(draft: core.TaskDraft) -> EditOutcome
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } {
+    let is_late = std.sync.Atomic.new(false)
+    scope {
+        let timer = fork {
+            if (try std.tasks.sleep(std.time.millis(APP_QUICK_EDIT_MS))) is .Ok(_) { is_late.store(true, .Release) }
+        }
+        defer std.tasks.Task.cancel(move timer)
+        edit_in_editor(draft, { => is_late.load(.Acquire) })
+    }
 }
 
 /// Handles one event; a paste's text is in `input`.

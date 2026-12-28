@@ -54,6 +54,9 @@ Tasks are stored in one SQLite file: `$XDG_DATA_HOME/tracker/tracker.db`, or
 `~/.local/share/tracker/tracker.db` when `XDG_DATA_HOME` isn't set. Several trackers can use the same
 file at once, and each board shows the others' changes within a second or two.
 
+`tracker` refuses, without changing it, a file that is a database of another program or that was made
+by a newer version of the tracker.
+
 ## Keys
 
 On the board:
@@ -76,12 +79,19 @@ On the board:
 
 The editor is `$VISUAL`, else `$EDITOR`, else `vi`. The first line is the summary, and everything
 below it is the description, which may use Markdown. Close the editor without changes, or with an
-empty file, to change nothing.
+empty file, to change nothing; the board then says `Nothing changed.`
+
+An editor that opens its own window may return at once, before you have written anything. The tracker
+then sees no change. Such an editor needs an option that makes it wait, for example:
+
+```sh
+export VISUAL="code --wait"
+```
 
 If your text can't be saved, for example because the task was changed elsewhere meanwhile, it stays
 in a temporary file. The board shows where until you save that same text, and `tracker` prints the
 path of every such file when you quit. Many systems empty the temporary folder on restart, so copy
-the text before then.
+the text before then. A file you delete yourself is no longer mentioned.
 
 ### Changing the board
 
@@ -131,15 +141,21 @@ curl http://127.0.0.1:8080/board
 curl -X DELETE http://127.0.0.1:8080/tasks/1
 ```
 
-A refused request answers `{"error": "<reason>"}` with one of these statuses:
+A refused request answers `{"error": "<reason>", "code": "<code>"}`. The reason is for people and may
+be reworded; the code stays the same.
 
-| Status | Meaning |
-|---|---|
-| 403 | the request came from another site or was addressed to another computer |
-| 404 | no such task |
-| 409 | the move isn't allowed, the version is old, or a removed column still has tasks |
-| 422 | the content isn't valid, such as an empty summary |
-| 503 | the task file can't be used right now |
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `forbidden` | the request came from another site or was addressed to another computer |
+| 404 | `not_found` | no such task or route |
+| 409 | `move_refused` | the move isn't allowed |
+| 409 | `conflict` | the version is old |
+| 409 | `column_in_use` | a removed column still has tasks |
+| 422 | `invalid` | the content isn't valid, such as an empty summary |
+| 503 | `unavailable` | the task file can't be used right now |
+
+Other statuses for a request that can't be handled, such as 400 and 405, also have the code `invalid`;
+those from 500 up have `unavailable`.
 
 ## Limits
 

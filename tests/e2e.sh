@@ -163,6 +163,7 @@ done
 cat >"$tmp/editor" <<EOF
 #!/bin/sh
 [ "\$1" = --wait ] || exit 9
+[ ! -e "$tmp/editor-quick" ] || exit 0
 rm -f "$tmp/editor-text"
 cp "\$2" "$tmp/editor-start"
 echo "\$2" >"$tmp/editor-file"
@@ -220,6 +221,12 @@ contains '"column":"todo"'
 [ ! -e "$edited_file" ] || fail "the edited file is still there: $edited_file"
 task=$(printf '%s' "$body" | sed 's/.*"id":\([0-9]*\).*/\1/')
 
+step "an editor that returns at once is pointed out"
+echo "" >"$tmp/editor-quick"
+types e
+sees "Nothing changed. If your editor opens its own window"
+rm "$tmp/editor-quick"
+
 step "a task added through the API is on the board within 3 seconds"
 api POST /tasks '{"summary":"Call the bank","description":""}'
 answers 201
@@ -241,6 +248,7 @@ step "the API refuses the same move and allows an allowed one"
 api POST "/tasks/$task/move" '{"column":"done"}'
 answers 409
 contains "Todo can't move to Done"
+contains '"code":"move_refused"'
 api POST "/tasks/$task/move" '{"column":"doing"}'
 answers 200
 sees "Doing (1)"

@@ -125,17 +125,20 @@ priv fn update_task(mut db: bsqlite.Database, mut task: core.Task) needs { std.s
 
 /// Opens a connection that holds the write lock. Without `commit`, closing it undoes its changes.
 priv fn begin_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
-    open_with(path, "BEGIN IMMEDIATE")?
+    open_with(path, "BEGIN IMMEDIATE", .Write)?
 }
+
+@derive(Copy, Eq)
+priv enum Access { Read, Write }
 
 /// Opens a connection and runs `sql` on it, retrying both while the database is locked.
 /// Only locking is retried: nothing after this is, so no change can be saved twice.
-priv fn open_with(path: str, sql: str) -> bsqlite.Database
+priv fn open_with(path: str, sql: str, access: Access) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
     let key = hash_key()?
     let deadline = std.sys.Clock.now() + LOCK_WAIT_NS
     loop (nap: i64 = 1) {
-        match move (try try_open_with(path, sql, key)) {
+        match move (try try_open_with(path, sql, access, key)) {
             .Ok(db) => break db,
             .Err(e) => wait_for_lock(e, deadline, nap)?,
         }
@@ -143,8 +146,9 @@ priv fn open_with(path: str, sql: str) -> bsqlite.Database
     }
 }
 
-priv fn try_open_with(path: str, sql: str, key: std.crypto.SipKey) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw_with_key(path, key)?
+priv fn try_open_with(path: str, sql: str, access: Access, key: std.crypto.SipKey) -> bsqlite.Database
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if access == .Write { bsqlite.Database.open_rw_with_key(path, key)? } else { bsqlite.Database.open_with_key(path, key)? }
     errdefer bsqlite.Database.close(move db)
     let _ = db.exec(sql)?
     db
