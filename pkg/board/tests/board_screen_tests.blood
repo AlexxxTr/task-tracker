@@ -1,0 +1,520 @@
+namespace board
+
+@derive(Copy)
+priv enum BoardTestMsg { Nop }
+
+priv fn board_test_task(id: u64, column: str, summary: str) -> core.Task {
+    core.Task {
+        id, summary: summary.clone(), description: "", column: column.clone(), version: 1,
+        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+    }
+}
+
+priv fn board_test_tasks() -> Vec<core.Task> {
+    [
+        board_test_task(1, "todo", "Fix login"),
+        board_test_task(2, "todo", "Add search"),
+        board_test_task(3, "doing", "Write docs"),
+        board_test_task(4, "done", "Set up repo"),
+    ]
+}
+
+priv fn board_test_screen() -> BoardScreen { BoardScreen.new(core.default_board(), board_test_tasks()) }
+
+/// Todo, Doing, Review, Done; Doing may move to all others.
+priv fn board_test_wide_flow() -> core.Board {
+    core.Board {
+        version: 1,
+        columns: [
+            core.Column { id: "todo", name: "Todo", next: ["doing"] },
+            core.Column { id: "doing", name: "Doing", next: ["done", "todo", "review"] },
+            core.Column { id: "review", name: "Review", next: [] },
+            core.Column { id: "done", name: "Done", next: ["doing", "todo"] },
+        ],
+    }
+}
+
+priv fn board_test_key(mut s: BoardScreen, code: u32, mods: u8, kind: u8) -> BoardAction {
+    s.on_key(terminal.Event.Key { code, mods, kind })
+}
+
+/// Presses each character of `keys` and gives the last action.
+priv fn board_test_type(mut s: BoardScreen, keys: str) -> BoardAction {
+    let last = BoardAction.None
+    for c in keys.chars() { last = board_test_key(mut s, c, 0, terminal.KEY_PRESS) }
+    last
+}
+
+priv fn board_test_enter(mut s: BoardScreen) -> BoardAction {
+    board_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+}
+
+priv fn board_test_escape(mut s: BoardScreen) -> BoardAction {
+    board_test_key(mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+}
+
+priv fn board_test_app(s: BoardScreen, width: u16, height: u16) -> tui.TestApp<BoardTestMsg> {
+    let app = tui.TestApp.new<BoardTestMsg>(width, height)
+    app.draw { mut v => draw_board(s, "API :8080", width, height, mut v) }
+    app
+}
+
+priv fn board_test_text(s: BoardScreen) -> str { board_test_app(s, 80, 24).text() }
+
+priv fn board_test_footer(s: BoardScreen) -> str { board_test_app(s, 80, 24).row(23) }
+
+test "the board shows columns, counts, the selection, status and key hints" {
+    let app = board_test_app(board_test_screen(), 80, 24)
+    assert app.row(0) == " Todo (2)                  Doing (1)                 Done (1)"
+    assert app.row(1) == " > Fix login               Write docs                Set up repo"
+    assert app.row(2) == "   Add search"
+    assert app.row(3) == ""
+    assert app.row(23) == " API :8080                                                h/l j/k H/L o e Enter"
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "j and k stop at the ends of the column" {
+    let s = board_test_screen()
+    board_test_type(mut s, "k")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+    board_test_type(mut s, "jjj")
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    board_test_type(mut s, "k")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "h and l stop at the outer columns" {
+    let s = board_test_screen()
+    board_test_type(mut s, "h")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "e") == .EditTask(3)
+    board_test_type(mut s, "lll")
+    assert board_test_type(mut s, "e") == .EditTask(4)
+}
+
+test "gg and G go to the first and last task" {
+    let s = board_test_screen()
+    board_test_type(mut s, "G")
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    board_test_type(mut s, "gg")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+    board_test_key(mut s, 'g', terminal.MOD_SHIFT, terminal.KEY_PRESS)
+    assert board_test_type(mut s, "e") == .EditTask(2)
+}
+
+test "g or d followed by another key does nothing" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "gj") == .None
+    assert board_test_type(mut s, "dj") == .None
+    assert board_test_type(mut s, "gd") == .None
+    assert board_test_type(mut s, "dg") == .None
+    assert board_test_type(mut s, "dq") == .None
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "an empty column has no task to act on" {
+    let s = BoardScreen.new(core.default_board(), [board_test_task(1, "todo", "Only")])
+    board_test_type(mut s, "l")
+    board_test_type(mut s, "jkggG")
+    assert board_test_type(mut s, "e") == .None
+    assert board_test_type(mut s, "dd") == .None
+    assert board_test_type(mut s, "H") == .None
+    assert board_test_type(mut s, "L") == .None
+    assert board_test_enter(mut s) == .None
+    board_test_type(mut s, "h")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "a board without tasks or columns still draws and takes keys" {
+    for board in [core.default_board(), core.Board { version: 1, columns: [] }] {
+        let s = BoardScreen.new(board, [])
+        board_test_type(mut s, "hjklggGHLdde")
+        assert board_test_enter(mut s) == .None
+        assert board_test_footer(s).contains("API :8080")
+        assert board_test_type(mut s, "o") == .CreateTask
+        assert board_test_type(mut s, "q") == .Quit
+    }
+}
+
+test "moving between empty columns is visible" {
+    let s = BoardScreen.new(core.default_board(), [])
+    let app = board_test_app(s, 80, 24)
+    let before = terminal.cell_style(app.rt.grid, 1, 0)
+    board_test_type(mut s, "l")
+    let after = terminal.cell_style(board_test_app(s, 80, 24).rt.grid, 1, 0)
+    assert before != after
+}
+
+test "single keys give their action" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "o") == .CreateTask
+    assert board_test_type(mut s, "r") == .Reload
+    assert board_test_type(mut s, "q") == .Quit
+    assert board_test_enter(mut s) == .OpenTask(1)
+    assert board_test_type(mut s, "x") == .None
+}
+
+test "L moves the task to the only column on the right" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "L") == .MoveTask { id: 1, column: "doing" }
+    assert board_test_key(mut s, 'L', terminal.MOD_SHIFT, terminal.KEY_PRESS) == .MoveTask { id: 1, column: "doing" }
+    assert board_test_key(mut s, 'l', terminal.MOD_SHIFT, terminal.KEY_PRESS) == .MoveTask { id: 1, column: "doing" }
+}
+
+test "H moves the task to the only column on the left" {
+    let s = board_test_screen()
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "H") == .MoveTask { id: 3, column: "todo" }
+    assert board_test_key(mut s, 'h', terminal.MOD_SHIFT, terminal.KEY_PRESS) == .MoveTask { id: 3, column: "todo" }
+}
+
+test "a move without an allowed column shows a message until the next key" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "H") == .Redraw
+    assert board_test_footer(s) == " Todo has no move to the left"
+    assert board_test_type(mut s, "x") == .Redraw
+    assert board_test_footer(s).contains("API :8080")
+}
+
+test "several allowed columns open a picker with only those columns" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "L") == .Redraw
+    let app = board_test_app(s, 80, 24)
+    assert app.row(21) == " > Review"
+    assert app.row(22) == "   Done"
+    assert app.row(23).starts_with(" Move to Review?")
+    board_test_type(mut s, "jj")
+    assert board_test_app(s, 80, 24).row(22) == " > Done"
+    assert board_test_enter(mut s) == .MoveTask { id: 3, column: "done" }
+    assert board_test_footer(s).contains("API :8080")
+}
+
+test "the picker goes up with k and closes with Esc" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    board_test_type(mut s, "llL")
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "H") == .Redraw
+    board_test_type(mut s, "jkk")
+    assert board_test_app(s, 80, 24).row(21) == " > Todo"
+    assert board_test_escape(mut s) == .Redraw
+    assert board_test_type(mut s, "e") == .EditTask(4)
+}
+
+test "dd asks before deleting" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "dd") == .Redraw
+    assert board_test_footer(s) == " Delete \"Fix login\"? y/n"
+    assert board_test_type(mut s, "y") == .DeleteTask(1)
+    assert board_test_footer(s).contains("API :8080")
+}
+
+test "only y confirms a deletion" {
+    let s = board_test_screen()
+    board_test_type(mut s, "dd")
+    assert board_test_type(mut s, "d") == .None
+    assert board_test_enter(mut s) == .None
+    assert board_test_type(mut s, "n") == .Redraw
+    assert board_test_type(mut s, "y") == .None
+    board_test_type(mut s, "dd")
+    assert board_test_escape(mut s) == .Redraw
+    assert board_test_type(mut s, "y") == .None
+}
+
+test "a long summary leaves the question readable" {
+    let s = BoardScreen.new(core.default_board(), [board_test_task(1, "todo", "A very long summary that can't fit")])
+    board_test_type(mut s, "dd")
+    let footer = board_test_app(s, 30, 6).row(5)
+    assert footer.starts_with(" Delete \"A very")
+    assert footer.ends_with("\"? y/n")
+}
+
+test "commands open the setup and quit" {
+    let s = board_test_screen()
+    board_test_type(mut s, ":board")
+    assert board_test_footer(s).starts_with(" :board")
+    assert board_test_enter(mut s) == .OpenSetup
+    board_test_type(mut s, ":q")
+    assert board_test_enter(mut s) == .Quit
+    board_test_type(mut s, ":")
+    assert board_test_enter(mut s) == .Redraw
+    assert board_test_footer(s).contains("API :8080")
+}
+
+test "a shifted colon opens the command line" {
+    let s = board_test_screen()
+    board_test_key(mut s, ':', terminal.MOD_SHIFT, terminal.KEY_PRESS)
+    board_test_type(mut s, "q")
+    assert board_test_enter(mut s) == .Quit
+}
+
+test "an unknown command shows a message" {
+    let s = board_test_screen()
+    board_test_type(mut s, ":nope")
+    assert board_test_enter(mut s) == .Redraw
+    assert board_test_footer(s) == " Unknown command: nope"
+}
+
+test "a command can be corrected or cancelled" {
+    let s = board_test_screen()
+    board_test_type(mut s, ":qx")
+    board_test_key(mut s, terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS)
+    assert board_test_enter(mut s) == .Quit
+    board_test_type(mut s, ":q")
+    assert board_test_escape(mut s) == .Redraw
+    assert board_test_enter(mut s) == .OpenTask(1)
+    board_test_type(mut s, ":")
+    board_test_key(mut s, terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS)
+    assert board_test_type(mut s, "q") == .Quit
+}
+
+test "key releases and other events change nothing" {
+    let s = board_test_screen()
+    s.set_message("Saved")
+    assert board_test_key(mut s, 'j', 0, terminal.KEY_RELEASE) == .None
+    assert s.on_key(.Focus(true)) == .None
+    assert board_test_footer(s) == " Saved"
+    board_test_type(mut s, "d")
+    board_test_key(mut s, 'd', 0, terminal.KEY_RELEASE)
+    board_test_type(mut s, "d")
+    assert board_test_footer(s).starts_with(" Delete")
+    board_test_escape(mut s)
+    board_test_type(mut s, ":q")
+    board_test_key(mut s, 'q', 0, terminal.KEY_RELEASE)
+    assert board_test_enter(mut s) == .Quit
+}
+
+test "a repeated key counts as pressed again" {
+    let s = board_test_screen()
+    board_test_key(mut s, 'j', 0, terminal.KEY_REPEAT)
+    assert board_test_type(mut s, "e") == .EditTask(2)
+}
+
+test "Ctrl-C is left to the terminal loop, even with a message or prompt" {
+    let s = board_test_screen()
+    s.set_message("Saved")
+    assert board_test_key(mut s, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS) == .None
+    board_test_type(mut s, ":")
+    assert board_test_key(mut s, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS) == .None
+}
+
+test "a message set during a prompt shows once the prompt closes" {
+    let s = board_test_screen()
+    board_test_type(mut s, "dd")
+    s.set_message("Storage unavailable")
+    assert board_test_footer(s).starts_with(" Delete")
+    board_test_type(mut s, "n")
+    assert board_test_footer(s) == " Storage unavailable"
+    board_test_type(mut s, "j")
+    assert board_test_footer(s).contains("API :8080")
+}
+
+test "a long message wraps so its end stays readable" {
+    let s = board_test_screen()
+    s.set_message("The task changed meanwhile. Your text is kept in /tmp/tracker-a1b2c3/task.md")
+    let app = board_test_app(s, 40, 8)
+    assert app.contains("/tmp/tracker-a1b2c3/task.md")
+    assert app.row(5) == ""
+    assert app.contains("> Fix login")
+    s.set_message(std.text.repeat("word ", 200))
+    let crowded = board_test_app(s, 40, 8)
+    assert crowded.contains("> Fix login")
+    assert crowded.row(7).starts_with(" word")
+}
+
+test "select_task selects a task in any column and ignores unknown ids" {
+    let s = board_test_screen()
+    s.select_task(4)
+    assert board_test_type(mut s, "e") == .EditTask(4)
+    s.select_task(99)
+    assert board_test_type(mut s, "e") == .EditTask(4)
+}
+
+test "refresh follows the selected task" {
+    let s = board_test_screen()
+    board_test_type(mut s, "j")
+    s.refresh(core.default_board(), [board_test_task(2, "todo", "Add search"), board_test_task(1, "todo", "Fix login")])
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    s.refresh(core.default_board(), [board_test_task(1, "todo", "Fix login"), board_test_task(2, "done", "Add search")])
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    board_test_type(mut s, "hh")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "refresh selects the nearest task when the selected one is deleted" {
+    let all: Vec<core.Task> = [board_test_task(1, "todo", "a"), board_test_task(2, "todo", "b"), board_test_task(3, "todo", "c"), board_test_task(4, "todo", "d")]
+    let s = BoardScreen.new(core.default_board(), all)
+    s.select_task(3)
+    s.refresh(core.default_board(), [board_test_task(2, "todo", "b"), board_test_task(4, "todo", "d")])
+    assert board_test_type(mut s, "e") == .EditTask(4)
+    s.refresh(core.default_board(), [board_test_task(9, "todo", "new"), board_test_task(2, "todo", "b")])
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    s.refresh(core.default_board(), [board_test_task(5, "done", "e")])
+    assert board_test_type(mut s, "e") == .None
+    assert board_test_type(mut s, "l") == .Redraw
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "e") == .EditTask(5)
+}
+
+test "refresh keeps an empty column selected when columns are reordered or removed" {
+    let s = BoardScreen.new(core.default_board(), [board_test_task(1, "todo", "Only")])
+    board_test_type(mut s, "l")
+    let columns = core.default_board().columns
+    let reordered = core.Board { version: 2, columns: [columns[1].clone(), columns[0].clone(), columns[2].clone()] }
+    s.refresh(reordered, [board_test_task(1, "todo", "Only")])
+    assert board_test_type(mut s, "e") == .None
+    board_test_type(mut s, "l")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+    s.refresh(core.Board { version: 3, columns: [columns[2].clone()] }, [board_test_task(7, "done", "Left")])
+    assert board_test_type(mut s, "e") == .EditTask(7)
+}
+
+test "refresh keeps a half-typed command and a half-typed dd" {
+    let s = board_test_screen()
+    board_test_type(mut s, ":boa")
+    s.refresh(core.default_board(), board_test_tasks())
+    board_test_type(mut s, "rd")
+    assert board_test_enter(mut s) == .OpenSetup
+    board_test_type(mut s, "d")
+    s.refresh(core.default_board(), board_test_tasks())
+    board_test_type(mut s, "d")
+    assert board_test_footer(s) == " Delete \"Fix login\"? y/n"
+}
+
+test "refresh keeps a prompt while its task exists" {
+    let s = board_test_screen()
+    board_test_type(mut s, "dd")
+    s.refresh(core.default_board(), [board_test_task(1, "doing", "Fix the login")])
+    assert board_test_footer(s) == " Delete \"Fix the login\"? y/n"
+    assert board_test_type(mut s, "y") == .DeleteTask(1)
+}
+
+test "refresh closes a prompt whose task has gone" {
+    for keys in ["ldd", "lL"] {
+        let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+        board_test_type(mut s, keys)
+        s.refresh(board_test_wide_flow(), [board_test_task(1, "todo", "Fix login")])
+        assert board_test_footer(s) == " \"Write docs\" was deleted"
+        assert board_test_enter(mut s) == .Redraw
+        assert board_test_type(mut s, "y") == .None
+    }
+}
+
+test "refresh keeps the message" {
+    let s = board_test_screen()
+    s.set_message("Saved")
+    s.refresh(core.default_board(), board_test_tasks())
+    assert board_test_footer(s) == " Saved"
+}
+
+priv fn board_test_crowded() -> BoardScreen {
+    let columns: Vec<core.Column> = []
+    for i in 0..12 {
+        let next: Vec<str> = []
+        for j in 0..12 { if j != i { next.push("c$j") } }
+        columns.push(core.Column { id: "c$i", name: "Column $i", next })
+    }
+    let tasks: Vec<core.Task> = []
+    for i in 1..=200 { tasks.push(board_test_task(i, "c7", "Task $i")) }
+    BoardScreen.new(core.Board { version: 1, columns }, tasks)
+}
+
+test "the selection stays visible on a small screen" {
+    let s = board_test_crowded()
+    for (id, shown) in [(1u64, "> Task 1"), (2, "> Task 2"), (100, "> Task 100"), (199, "> Task 199"), (200, "> Task 200")] {
+        s.select_task(id)
+        let app = board_test_app(s, 20, 6)
+        assert app.contains(shown)
+        assert app.row(0) == " Column 7 (200)"
+        assert app.row(5) == " API :8080"
+        assert board_test_app(s, 1, 1).text() == ">"
+    }
+}
+
+test "every column can be reached on a small screen" {
+    let s = board_test_crowded()
+    for i in 0..12 {
+        assert board_test_app(s, 40, 6).contains("Column $i (")
+        board_test_type(mut s, "l")
+    }
+}
+
+test "every size draws in every mode without losing the selection" {
+    let app = tui.TestApp.new<BoardTestMsg>(1, 1)
+    for keys in ["", "dd", "L", ":board", "Lj"] {
+        let s = board_test_crowded()
+        s.select_task(150)
+        board_test_type(mut s, keys)
+        for width in 1u16..=34 {
+            for height in 1u16..=9 {
+                app.resize(width, height)
+                app.draw { mut v => draw_board(s, "API :8080", width, height, mut v) }
+                if keys.is_empty() || height >= 4 { assert app.contains(">") }
+                assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            }
+        }
+        s.set_message("A message that is longer than most of these widths")
+        for width in 1u16..=34 {
+            app.resize(width, 5)
+            app.draw { mut v => draw_board(s, "API :8080", width, 5, mut v) }
+            assert app.contains(">")
+        }
+        app.resize(1, 1)
+        app.draw { mut v => draw_board(s, "", 0, 0, mut v) }
+    }
+}
+
+test "a long picker keeps its selection visible" {
+    let s = board_test_crowded()
+    s.select_task(1)
+    board_test_type(mut s, "Hjjjjjj")
+    let app = board_test_app(s, 24, 6)
+    assert app.contains("> Column 6")
+    assert app.contains("> Task 1")
+}
+
+test "wide characters, emoji and escape codes stay in their column" {
+    let summaries = [
+        "日本語日本語日本語日本語日本語日本語",
+        "👩‍👩‍👧‍👦 🇧🇪 ✅ 👍🏽 family flags and more text",
+        "a\u{1b}[2Jb\u{1b}]0;title\u{7} c\u{202e}d",
+        "two\nlines\r\n\tand more",
+    ]
+    for summary in summaries {
+        let s = BoardScreen.new(
+            core.default_board(),
+            [board_test_task(1, "todo", summary), board_test_task(2, "todo", "Second"), board_test_task(3, "doing", "Neighbour")],
+        )
+        let app = board_test_app(s, 80, 24)
+        assert app.row(1).ends_with(" Neighbour")
+        assert terminal.cell_text(app.rt.grid, 27, 1) == "N"
+        assert app.row(2) == "   Second"
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        board_test_type(mut s, "dd")
+        assert board_test_footer(s).ends_with("\"? y/n")
+    }
+}
+
+test "escape codes are removed from summaries, names, messages and the status" {
+    let columns: Vec<core.Column> = [core.Column { id: "a", name: "In\u{1b}[31m box", next: [] }]
+    let s = BoardScreen.new(core.Board { version: 1, columns }, [board_test_task(1, "a", "a\u{1b}[2Jb")])
+    let app = tui.TestApp.new<BoardTestMsg>(80, 24)
+    app.draw { mut v => draw_board(s, "off\u{1b}[2J: used", 80, 24, mut v) }
+    assert app.row(0) == " In box (1)"
+    assert app.row(1) == " > ab"
+    assert app.row(23).starts_with(" off: used ")
+    s.set_message("bad\u{1b}[2J\nnews")
+    assert board_test_footer(s) == " bad news"
+}
+
+test "a long column name keeps its count" {
+    let columns: Vec<core.Column> = [
+        core.Column { id: "a", name: "A column name that is far too long", next: [] },
+        core.Column { id: "b", name: "Next", next: [] },
+    ]
+    let s = BoardScreen.new(core.Board { version: 1, columns }, [])
+    let header = board_test_app(s, 40, 6).row(0)
+    assert header.contains("… (0)")
+    assert header.ends_with(" Next (0)")
+}
