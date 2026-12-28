@@ -6,10 +6,23 @@ namespace store
 pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
     make_folder(path)?
     check_owner(path)?
-    // The file remembers WAL mode, so later connections use it too.
-    let db = open_with(path, "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE", .Write)?
+    make_file(path)
+    create_tables(path)?
+    // Only now is the file surely a tracker's. It remembers WAL mode, so later connections use it too.
+    bsqlite.Database.close(open_with(path, "PRAGMA journal_mode=WAL", .Write)?)
+}
+
+/// Creates an empty file if there is none, as SQLite does: `bsqlite` waits until the first commit, and
+/// a file that doesn't exist can't be locked. If this fails, opening the database says why.
+priv fn make_file(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.open(path, .CreateNew)) is .Ok(file) { std.sys.close_quiet(move file) }
+}
+
+/// Creates and marks what is missing, all at once.
+priv fn create_tables(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    let db = begin_write(path)?
     defer bsqlite.Database.close(move db)
-    // Again, now that no other tracker can change the file meanwhile.
+    // Checks again, now that no other program can change the file meanwhile.
     let version = tracker_version(mut db)?
     let _ = change(mut db, BOARD_TABLE, [])?
     let _ = change(mut db, TASKS_TABLE, [])?

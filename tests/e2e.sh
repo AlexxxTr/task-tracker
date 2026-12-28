@@ -227,6 +227,23 @@ types e
 sees "Nothing changed. If your editor opens its own window"
 rm "$tmp/editor-quick"
 
+step "in the task view, a message about an edit shows until the next one is saved"
+presses Enter
+sees "j/k scroll"
+echo "" >"$tmp/editor-quick"
+types e
+sees "Nothing changed. If your editor opens its own window"
+sees "With numbers."
+rm "$tmp/editor-quick"
+types e
+opens_editor
+finish_editor $'Write the report\n\nWith **more** numbers.\n'
+sees "With more numbers."
+sees "j/k scroll"
+types q
+sees "> Write the report"
+off_screen "Nothing changed." || fail "the board repeats an old message"
+
 step "a task added through the API is on the board within 3 seconds"
 api POST /tasks '{"summary":"Call the bank","description":""}'
 answers 201

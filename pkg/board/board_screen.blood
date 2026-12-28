@@ -378,8 +378,11 @@ pub fn draw_board<Msg>(s: BoardScreen, status: str, width: u16, height: u16, mut
 
 /// One line, or more for a long message.
 priv fn board_footer_height(s: BoardScreen, width: u16, height: u16, method: ui.tokens.WidthMethod) -> u16 {
-    if !(s.prompt is .Closed) { return 1 }
-    let notice = board_line(board_notice(s))
+    if s.prompt is .Closed { board_notice_height(board_line(board_notice(s)), width, height, method) } else { 1 }
+}
+
+/// The rows for `notice`, or for the line shown when there is none. Some stay for the text above.
+priv fn board_notice_height(notice: str, width: u16, height: u16, method: ui.tokens.WidthMethod) -> u16 {
     if notice.is_empty() { return if height > 1 { 1 } else { 0 } }
     let lines = board_line_starts(notice, width - board_indent(width), method).len()
     let room: u16 = if height > 3 { height - 2 } else { 1 }
@@ -488,9 +491,7 @@ priv fn board_draw_footer<Msg>(s: BoardScreen, status: str, width: u16, height: 
             .Closed => {
                 let notice = board_line(board_notice(s))
                 if !notice.is_empty() {
-                    let ink = theme.warn.foreground
-                    let lines = board_last_lines(notice, text_width, height, method)
-                    v.text(lines, width: .Fixed(text_width), height: .Fixed(height), wrap: true, foreground: ink)
+                    board_draw_notice(notice, text_width, height, mut v)
                     return
                 }
                 let line = board_line(status)
@@ -502,6 +503,13 @@ priv fn board_draw_footer<Msg>(s: BoardScreen, status: str, width: u16, height: 
             },
         }
     }
+}
+
+/// Clean text, wrapped. If it doesn't fit, its end stays.
+priv fn board_draw_notice<Msg>(notice: str, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let ink = v.theme().warn.foreground
+    let lines = board_last_lines(notice, width, height, v.width_method)
+    v.text(lines, width: .Fixed(width), height: .Fixed(height), wrap: true, foreground: ink)
 }
 
 /// Shortens `subject`, not the question around it.

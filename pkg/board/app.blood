@@ -122,12 +122,13 @@ priv fn app_drop_missing(mut a: App) needs { std.sys.Fs } {
 
 /// Saves what came out of the editor. The file is deleted only after its text is stored.
 fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.TrackerApi, std.sys.Fs } {
+    app_tell(mut a, "") // drops what an earlier edit said
     match outcome {
         .Unchanged { quick } => {
+            // What reading the data has to say matters more.
+            if !a.reload() { return }
             let advice = if quick { " If your editor opens its own window, it may need an option such as --wait." } else { "" }
             app_tell(mut a, "Nothing changed.$advice")
-            // Last, because what it may have to say matters more.
-            a.reload()
         },
         .Failed { reason, path } => {
             a.reload()
@@ -149,23 +150,30 @@ fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.
 }
 
 /// Reads the newest data into every screen. The setup screen keeps its draft and only counts the tasks again.
-priv fn App.reload(mut a: App) needs { api.TrackerApi } {
+/// Gives false when it had to show a message.
+priv fn App.reload(mut a: App) -> bool needs { api.TrackerApi } {
     let data = match move (try app_read()) {
         .Ok(data) => data,
-        .Err(error) => return app_tell(mut a, error_text(error)),
+        .Err(error) => {
+            app_tell(mut a, error_text(error))
+            return false
+        },
     }
     a.board.refresh(data.board, data.tasks)
     app_refresh_setup(mut a, data.tasks)
-    if a.screen is .Task(view) {
-        let old = view.task.clone()
-        let found = data.tasks.find_index { task => task.id == old.id }
-        if found is .Some(at) {
-            app_show_task(mut a, data.tasks[at])
-        } else {
-            a.screen = .Board
-            app_tell(mut a, "\"${old.summary}\" was deleted")
-        }
+    let .Task(view) = a.screen else { return true }
+    let old = view.task.clone()
+    let unread = view.message.clone()
+    let found = data.tasks.find_index { task => task.id == old.id }
+    if found is .Some(at) {
+        app_show_task(mut a, data.tasks[at])
+        return true
     }
+    a.screen = .Board
+    // The view's message may say why a text wasn't saved, and end in its path.
+    let rest = if unread.is_empty() { "" } else { ". $unread" }
+    app_tell(mut a, "\"${old.summary}\" was deleted$rest")
+    false
 }
 
 /// Lets an open setup screen count the newest tasks.
@@ -190,12 +198,16 @@ priv fn app_show_task(mut a: App, task: core.Task) {
     }
 }
 
-/// Shows `text` until the next key. The task view has no place for it, so there it waits for the board.
+/// Shows `text` on the open screen until the next key.
 priv fn app_tell(mut a: App, text: str) {
     match move std.mem.replace(mut a.screen, AppScreen.Board) {
         .Setup(view) => {
             view.set_message(text)
             a.screen = .Setup(view)
+        },
+        .Task(view) => {
+            view.set_message(text)
+            a.screen = .Task(view)
         },
         other => {
             a.board.set_message(text)
@@ -255,7 +267,6 @@ priv fn app_start_edit(mut a: App, id: u64) -> tui.Action needs { api.TrackerApi
             .Quit
         },
         .Err(error) => {
-            a.screen = .Board
             app_refuse(mut a, error)
             .Redraw
         },
@@ -269,9 +280,8 @@ priv fn app_store_edit(edit: AppEdit, draft: core.TaskDraft) -> core.Task needs 
     })?
 }
 
-/// Shows `reason` on the board, and keeps showing where the text is. `path` is empty when no file was kept.
+/// Shows `reason`. The board keeps showing where the text is; `path` is empty when no file was kept.
 priv fn app_refuse_edit(mut a: App, reason: str, path: str) {
-    a.screen = .Board
     if path.is_empty() { return app_tell(mut a, reason) }
     a.kept.push(path.clone())
     app_tell(mut a, "$reason (your text is in $path)")

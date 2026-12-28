@@ -8,14 +8,25 @@ pub struct TaskScreen {
     priv offset: u32, // lines scrolled off the top
     priv max_offset: u32, // as of the last draw, which knows the wrapped height
     priv pending_g: bool,
+    priv message: str,
 }
 
 pub fn TaskScreen.new(task: core.Task) -> TaskScreen {
-    TaskScreen { task: task.clone(), offset: 0, max_offset: 0, pending_g: false }
+    TaskScreen { task: task.clone(), offset: 0, max_offset: 0, pending_g: false, message: "" }
 }
+
+/// Shows `text` instead of the key hints until the next key.
+pub fn TaskScreen.set_message(mut s: TaskScreen, text: str) { s.message = text.clone() }
 
 pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     if !board_is_press(ev) || (board_is_repeat(ev) && !board_is_any_key(ev, "jkG")) { return .None }
+    let had_message = !s.message.is_empty()
+    s.message = ""
+    let action = task_on_press(mut s, ev)
+    if had_message && action == .None { .Redraw } else { action }
+}
+
+priv fn task_on_press(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     if s.pending_g {
         s.pending_g = false
         if !board_key_is(ev, 'g') { return .None }
@@ -31,18 +42,35 @@ pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     .None
 }
 
-/// Draws the summary, then `body` (the rendered description), scrolling together.
+/// Draws the summary, then `body` (the rendered description), scrolling together above the last lines.
 @inline
 pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.View<Msg>, body: (mut tui.View<Msg>) -> ()) {
     if width == 0 || height == 0 { return }
     let theme = v.theme()
     let indent = board_indent(width)
-    let text_height = if height > 1 { height - 1 } else { height }
-    let slot = v.decl.scrolls.len()
+    let notice = board_line(s.message)
+    let footer_height = board_notice_height(notice, width, height, v.width_method)
     let screen = v.open_col(width: .Fixed(width), height: .Fixed(height))
     defer v.end(move screen)
 
-    v.scroll("task", width: .Fixed(width), height: .Fixed(text_height), offset_y: s.offset, padding: .{ left: indent.to_u8() }) { mut v =>
+    if height > footer_height { task_draw_text(mut s, width, height - footer_height, mut v, body) }
+    if footer_height == 0 { return }
+    let footer_width = width - indent
+    v.row(width: .Fixed(width), height: .Fixed(footer_height), padding: .{ left: indent.to_u8() }) { mut v =>
+        if notice.is_empty() {
+            board_draw_text("j/k scroll  e edit  q back", footer_width, .{ foreground: theme.faint.foreground }, mut v)
+        } else {
+            board_draw_notice(notice, footer_width, footer_height, mut v)
+        }
+    }
+}
+
+@inline
+priv fn task_draw_text<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.View<Msg>, body: (mut tui.View<Msg>) -> ()) {
+    let theme = v.theme()
+    let indent = board_indent(width)
+    let slot = v.decl.scrolls.len()
+    v.scroll("task", width: .Fixed(width), height: .Fixed(height), offset_y: s.offset, padding: .{ left: indent.to_u8() }) { mut v =>
         // A scroll lets its children grow sideways; this column makes long lines wrap.
         let text = v.open_col(width: .Fill)
         defer v.end(move text)
@@ -51,12 +79,6 @@ pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.Vie
         body(mut v)
     }
     task_keep_in_bounds(mut s, slot, mut v)
-    if height > 1 {
-        let hints_width = width - indent
-        v.row(width: .Fixed(width), height: .Fixed(1), padding: .{ left: indent.to_u8() }) { mut v =>
-            board_draw_text("j/k scroll  e edit  q back", hints_width, .{ foreground: theme.faint.foreground }, mut v)
-        }
-    }
 }
 
 /// Measures the text just declared in scroll `slot`, because painting doesn't limit the offset.

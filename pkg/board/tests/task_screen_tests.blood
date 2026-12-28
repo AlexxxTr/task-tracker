@@ -177,3 +177,52 @@ test "the task view draws at every small size" {
     let app = tui.TestApp.new<TaskTestMsg>(1, 1)
     let _ = app.draw { mut v => draw_task(mut s, 0, 0, mut v) { mut v => v.text("x") } }
 }
+
+test "a message replaces the key hints until the next key" {
+    let s = task_test_screen("Fix login")
+    // One key that does nothing, one that waits for another, and one that scrolls.
+    for keys in ["x", "g", "j"] {
+        s.set_message("Not\u{1b}[2J\nsaved")
+        let app = task_test_draw(mut s, 40, 10, 2)
+        assert app.row(9) == " Not saved" && app.row(0) == " Fix login"
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        // Letting go of the last key isn't a new one.
+        assert task_test_key(mut s, 'e', 0, terminal.KEY_RELEASE) == .None
+        assert task_test_draw(mut s, 40, 10, 2).contains("Not saved")
+        assert task_test_type(mut s, keys) == .Redraw
+        assert task_test_draw(mut s, 40, 10, 2).row(9) == " j/k scroll  e edit  q back"
+    }
+}
+
+test "a long message in the task view wraps and keeps its end" {
+    let s = task_test_screen("Fix login")
+    s.set_message("The task changed meanwhile. Your text is kept in /tmp/tracker-a1b2c3.md")
+    let app = task_test_draw(mut s, 40, 10, 2)
+    assert app.contains("The task changed") && app.contains("/tmp/tracker-a1b2c3.md")
+    s.set_message("${std.text.repeat("word ", 200)}kept in /tmp/tracker-a1b2c3.md")
+    for (width, height) in [(40u16, 8u16), (30, 4), (30, 2), (30, 1)] {
+        let cut = task_test_draw(mut s, width, height, 2)
+        assert cut.row(height.to_u64() - 1).ends_with("/tmp/tracker-a1b2c3.md")
+        assert height == 1 || cut.contains("Fix login")
+    }
+}
+
+test "the end of the text can be reached while a message shows" {
+    let s = task_test_screen("Fix login")
+    s.set_message("Three lines of text, because it is so very long that it wraps a few times over")
+    task_test_draw(mut s, 40, 10, 30)
+    assert task_test_type(mut s, "G") == .Redraw
+    s.set_message("Not saved")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 8, " line 29")
+}
+
+test "a message in the task view draws at every small size" {
+    let s = task_test_screen("Fix login")
+    s.set_message("A message that is longer than most of these widths")
+    for width in 1u16..=12 {
+        for height in 1u16..=6 {
+            let app = task_test_draw(mut s, width, height, 30)
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        }
+    }
+}

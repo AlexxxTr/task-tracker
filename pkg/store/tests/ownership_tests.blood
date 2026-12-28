@@ -136,3 +136,113 @@ test "preparing the same unmarked file in parallel works" {
         }
     }
 }
+
+const NOTES: str = "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('mine')"
+
+/// Creates a database as another program does, holding the write lock for a while before it commits.
+fn create_slowly(path: str, locked: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE; $NOTES")?
+    locked.store(true, .Release)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = db.exec("COMMIT")?
+}
+
+test "a database that another program is creating is refused and not changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        // The same database, made without a tracker near it.
+        let alone = dir.join("alone.db")?
+        raw_exec(alone, "BEGIN IMMEDIATE; $NOTES; COMMIT")?
+        let path = dir.join("other.db")?
+        std.sys.write_text(path, "")? // SQLite makes an empty file first; `bsqlite` would wait until the commit
+        let locked = std.sync.Atomic.new(false)
+        scope {
+            let creator = fork { try create_slowly(path, locked) }
+            wait_for(locked)
+            let refused = try prepare(path)
+            let done = creator.join_ok()
+            std.test.assert_eq("creator", if done is .Err(e) { bsqlite.error_text(e) } else { "" }, "")
+            std.test.assert_eq("refused", unavailable_reason(refused), FOREIGN)
+        }
+        assert std.sys.Fs.read(path)? == std.sys.Fs.read(alone)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+/// Makes a tracker's file that isn't in WAL mode, as when a tracker ended right after creating it.
+fn make_without_wal(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error, bsqlite.Error } {
+    prepare(path)?
+    raw_exec(path, "PRAGMA journal_mode=DELETE")?
+}
+
+fn journal_mode(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query("PRAGMA journal_mode")?
+    let .Some(cell) = found.cell(0, 0) else { return "" }
+    cell.as_str() ?? ""
+}
+
+test "a tracker file without WAL gets it, after waiting for a lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        make_without_wal(path)?
+        assert journal_mode(path)? == "delete"
+        let locked = std.sync.Atomic.new(false)
+        scope {
+            let holder = fork { try hold_lock(path, locked, std.time.millis(300)) }
+            wait_for(locked)
+            let ready = try prepare(path)
+            assert holder.join_ok().is_ok()
+            assert ready == .Ok(())
+        }
+        assert journal_mode(path)? == "wal"
+    }
+}
+
+/// Reads the file at `path` for `hold`, and sets `reading` once it started.
+fn read_slowly(path: str, reading: std.sync.Atomic<bool>, hold: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN; SELECT count(*) FROM sqlite_schema")?
+    reading.store(true, .Release)
+    std.sys.Clock.sleep(hold)
+}
+
+test "a tracker file from before the mark, without WAL, is marked after waiting for a reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        make_without_wal(path)?
+        raw_exec(path, "PRAGMA user_version = 0")?
+        let reading = std.sync.Atomic.new(false)
+        scope {
+            let reader = fork { try read_slowly(path, reading, std.time.millis(300)) }
+            wait_for(reading)
+            let ready = try prepare(path)
+            assert reader.join_ok().is_ok()
+            assert ready == .Ok(())
+        }
+        assert user_version(path)? == .Some(1) && journal_mode(path)? == "wal"
+    }
+}
+
+test "preparing the same file without WAL in parallel works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        for round in 0..10u64 {
+            let path = dir.join("$round.db")?
+            make_without_wal(path)?
+            let ready = std.tasks.par_map([1u64, 2, 3, 4], { _ => (try prepare(path)) == .Ok(()) })
+            assert !ready.contains(false)
+            assert journal_mode(path)? == "wal"
+        }
+    }
+}
