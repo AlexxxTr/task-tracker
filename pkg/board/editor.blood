@@ -18,6 +18,9 @@ pub fn editor_command(visual: Option<str>, editor: Option<str>) -> Vec<str> {
 
 /// Opens `initial` in the user's editor and waits until it closes. An edited file stays on disk
 /// until `discard_edit`, so nothing typed is lost when saving the task fails.
+///
+/// Call it with no terminal session open: it saves the handling of SIGINT and restores it
+/// afterwards, which would undo a change that a session makes or ends meanwhile.
 pub fn edit_in_editor(initial: core.TaskDraft) -> EditOutcome
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } {
     let original = core.format_task_file(initial)

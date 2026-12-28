@@ -194,8 +194,10 @@ test "control sequences never reach the terminal" {
 
 test "tiny widths and deep nesting don't trap or lose the text" {
     let source = "# 日本\n\n> - 1. **a** `b`\n>   - [ ] c\n\n```\n日 x\n```\n\n| h |\n|--|\n| 日 |\n\n---\n[l](u)"
-    for width: u16 in 0..12 {
-        let _ = md_drawn(source, width)
+    for width: u16 in 1..12 {
+        let shown = md_text(source, width).replace("\n", "").replace(" ", "")
+        for word in ["•", "1.", "a", "b", "[]", "c", "x", "h", "l", "(u)"] { assert shown.contains(word) }
+        assert width == 1 || shown.contains("日")
     }
     assert md_text(source, 0) == ""
     assert md_text("abc", 1) == "a\nb\nc"
@@ -204,6 +206,15 @@ test "tiny widths and deep nesting don't trap or lose the text" {
     for _ in 0..300u64 { deep.push("> - ") }
     deep.push("end")
     assert md_text(deep, 20).contains("end")
+}
+
+test "a marker too wide for a narrow view gets its own line" {
+    assert md_text("- [x] done\n- [ ] open", 5) == "[x]\ndone\n[ ]\nopen"
+    assert md_text("- [x] a b\n\n  c", 4) == "[x]\na b\n\nc"
+    assert md_text("1. [ ] open it", 9) == "1. [ ]\nopen it"
+    assert md_text("- - [ ] a", 5) == "• [ ]\na"
+    assert md_text("- [x] a", 2) == "[x\n]\na"
+    assert md_text("- [ ] roomy", 9) == "[ ] roomy"
 }
 
 test "drawing again gives the same screen" {

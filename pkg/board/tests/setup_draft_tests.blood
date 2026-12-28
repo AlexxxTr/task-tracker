@@ -48,6 +48,16 @@ test "a taken id gets the next free number" {
     core.validate_columns(d.columns)?
 }
 
+test "the original board's ids aren't reused after their column is removed" {
+    let d = setup_default_draft()
+    d.remove(1, 0)?
+    d.add(1, "Doing")?
+    assert setup_ids(d) == "todo doing-2 done"
+    d.rename(0, "Later")?
+    d.add(0, "Todo")?
+    assert setup_ids(d) == "todo-2 todo doing-2 done"
+}
+
 test "a name without letters or digits gets the id column" {
     let d = SetupDraft.new([])
     d.add(0, "🚀")?
@@ -116,6 +126,14 @@ test "a column with tasks can't be removed" {
     assert setup_remove_refusal(mut d, 1, 2) == "\"Doing\" has 2 tasks. Move or delete them first."
     assert setup_remove_refusal(mut d, 1, 1) == "\"Doing\" has 1 task. Move or delete it first."
     assert setup_ids(d) == "todo doing done"
+}
+
+test "labels number only the names that occur more than once" {
+    let d = setup_default_draft()
+    assert std.text.join(d.labels(), "|") == "Todo|Doing|Done"
+    d.add(3, "Todo")?
+    assert std.text.join(d.labels(), "|") == "1 Todo|Doing|Done|4 Todo"
+    assert setup_remove_refusal(mut d, 3, 2) == "\"4 Todo\" has 2 tasks. Move or delete them first."
 }
 
 test "the last column can't be removed" {

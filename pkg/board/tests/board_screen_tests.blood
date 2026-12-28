@@ -103,14 +103,85 @@ test "gg and G go to the first and last task" {
     assert board_test_type(mut s, "e") == .EditTask(2)
 }
 
-test "g or d followed by another key does nothing" {
+test "g followed by another key does nothing" {
     let s = board_test_screen()
     assert board_test_type(mut s, "gj") == .None
-    assert board_test_type(mut s, "dj") == .None
     assert board_test_type(mut s, "gd") == .None
-    assert board_test_type(mut s, "dg") == .None
-    assert board_test_type(mut s, "dq") == .None
     assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "one d says how to delete, and any other key then does its normal job" {
+    let s = board_test_screen()
+    assert board_test_type(mut s, "d") == .Redraw
+    assert board_test_footer(s) == " Press d again to delete"
+    assert board_test_type(mut s, "j") == .Redraw
+    assert board_test_footer(s).contains("API :8080")
+    assert board_test_type(mut s, "e") == .EditTask(2)
+    assert board_test_type(mut s, "dq") == .Quit
+    assert board_test_type(mut s, "dx") == .Redraw
+    assert board_test_footer(s).contains("API :8080")
+    board_test_type(mut s, "dgg")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "modifier keys alone change nothing" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    for code in [57441u32, 57442, 57443, 57444, 57447, 57448, 57449, 57450] {
+        s.set_message("Saved")
+        assert board_test_key(mut s, code, terminal.MOD_SHIFT, terminal.KEY_PRESS) == .None
+        assert board_test_footer(s) == " Saved"
+        board_test_type(mut s, "d")
+        assert board_test_key(mut s, code, 0, terminal.KEY_PRESS) == .None
+        board_test_type(mut s, "d")
+        assert board_test_footer(s).starts_with(" Delete")
+        board_test_escape(mut s)
+        board_test_type(mut s, ":q")
+        assert board_test_key(mut s, code, 0, terminal.KEY_PRESS) == .None
+        assert board_test_enter(mut s) == .Quit
+    }
+}
+
+test "holding a key repeats only movement and typing" {
+    let s = board_test_screen()
+    s.set_message("Saved")
+    let commands: Vec<u32> = ['q', 'e', 'o', 'r', 'd', 'H', 'L', ':', terminal.KEY_ENTER]
+    for code in commands {
+        assert board_test_key(mut s, code, 0, terminal.KEY_REPEAT) == .None
+        assert board_test_footer(s) == " Saved"
+    }
+    board_test_type(mut s, "d")
+    assert board_test_key(mut s, 'd', 0, terminal.KEY_REPEAT) == .None
+    assert board_test_footer(s) == " Press d again to delete"
+    board_test_type(mut s, "d")
+    assert board_test_key(mut s, 'y', 0, terminal.KEY_REPEAT) == .None
+    board_test_escape(mut s)
+
+    board_test_type(mut s, ":")
+    board_test_key(mut s, ':', 0, terminal.KEY_REPEAT)
+    assert board_test_footer(s) == " :█"
+    board_test_type(mut s, "a")
+    board_test_key(mut s, 'a', 0, terminal.KEY_REPEAT)
+    assert board_test_footer(s) == " :aa█"
+    board_test_key(mut s, terminal.KEY_BACKSPACE, 0, terminal.KEY_REPEAT)
+    assert board_test_footer(s) == " :a█"
+    assert board_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT) == .None
+    assert board_test_footer(s) == " :a█"
+}
+
+test "holding g doesn't swallow the next key" {
+    let s = board_test_screen()
+    board_test_type(mut s, "jg")
+    board_test_key(mut s, 'g', 0, terminal.KEY_REPEAT)
+    board_test_type(mut s, "g")
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "holding a key in the picker moves but doesn't choose" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    board_test_type(mut s, "lL")
+    assert board_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT) == .None
+    assert board_test_key(mut s, 'j', 0, terminal.KEY_REPEAT) == .Redraw
+    assert board_test_enter(mut s) == .MoveTask { id: 3, column: "done" }
 }
 
 test "an empty column has no task to act on" {
@@ -321,6 +392,12 @@ test "a long message wraps so its end stays readable" {
     let crowded = board_test_app(s, 40, 8)
     assert crowded.contains("> Fix login")
     assert crowded.row(7).starts_with(" word")
+    s.set_message("${std.text.repeat("word ", 200)}kept in /tmp/tracker-a1b2c3.md")
+    for (width, height) in [(40u16, 8u16), (30, 4), (30, 1)] {
+        let cut = board_test_app(s, width, height)
+        assert cut.row(height.to_u64() - 1).ends_with("/tmp/tracker-a1b2c3.md")
+        assert height == 1 || cut.contains("> Fix login")
+    }
 }
 
 test "select_task selects a task in any column and ignores unknown ids" {
@@ -368,6 +445,83 @@ test "refresh keeps an empty column selected when columns are reordered or remov
     assert board_test_type(mut s, "e") == .EditTask(1)
     s.refresh(core.Board { version: 3, columns: [columns[2].clone()] }, [board_test_task(7, "done", "Left")])
     assert board_test_type(mut s, "e") == .EditTask(7)
+}
+
+/// `board_test_wide_flow` without the column at `gone`, or moves to it.
+priv fn board_test_flow_without(gone: str) -> core.Board {
+    let board = board_test_wide_flow()
+    board.columns.retain { column => column.id != gone }
+    for column in mut board.columns { column.next.retain { next => next != gone } }
+    board
+}
+
+test "refresh selects the nearest task when the selected task's column is missing" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    s.select_task(3)
+    s.refresh(board_test_flow_without("doing"), board_test_tasks())
+    // Review took its place but is empty; Todo and Done are equally near.
+    assert board_test_app(s, 80, 24).contains("> Set up repo")
+    assert board_test_type(mut s, "e") == .EditTask(4)
+
+    s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    s.select_task(4)
+    s.refresh(board_test_flow_without("done"), board_test_tasks())
+    assert board_test_app(s, 80, 24).contains("> Write docs")
+    assert board_test_type(mut s, "e") == .EditTask(3)
+}
+
+test "refresh closes a prompt whose task is no longer shown" {
+    for keys in ["dd", "H"] {
+        let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+        s.select_task(4)
+        board_test_type(mut s, keys)
+        s.refresh(board_test_flow_without("done"), board_test_tasks())
+        assert board_test_footer(s) == " \"Set up repo\" is no longer on the board"
+        assert board_test_type(mut s, "y") == .Redraw
+        assert board_test_type(mut s, "e") == .EditTask(3)
+    }
+}
+
+test "refresh forgets a d pressed for a task that is no longer selected" {
+    let s = board_test_screen()
+    board_test_type(mut s, "d")
+    s.refresh(core.default_board(), [board_test_task(2, "todo", "Add search")])
+    assert board_test_footer(s).contains("API :8080")
+    assert board_test_type(mut s, "d") == .Redraw
+    assert board_test_footer(s) == " Press d again to delete"
+}
+
+test "refresh updates the columns in an open picker" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    board_test_type(mut s, "lLj")
+    s.refresh(board_test_flow_without("review"), board_test_tasks())
+    let app = board_test_app(s, 80, 24)
+    assert app.row(22) == " > Done"
+    assert !app.contains("Review")
+    assert board_test_enter(mut s) == .MoveTask { id: 3, column: "done" }
+}
+
+test "an open picker keeps its choice when a column before it goes or comes" {
+    let s = BoardScreen.new(board_test_flow_without("review"), board_test_tasks())
+    s.select_task(4)
+    board_test_type(mut s, "Hj")
+    assert board_test_footer(s).starts_with(" Move to Doing?")
+    let board = board_test_wide_flow()
+    board.columns[3].next.retain { next => next != "todo" }
+    s.refresh(board, board_test_tasks())
+    assert board_test_footer(s).starts_with(" Move to Doing?")
+    s.refresh(board_test_wide_flow(), board_test_tasks())
+    assert board_test_footer(s).starts_with(" Move to Doing?")
+}
+
+test "refresh closes a picker without columns left and says so" {
+    let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
+    board_test_type(mut s, "lL")
+    let board = board_test_wide_flow()
+    board.columns[1].next = ["todo"]
+    s.refresh(board, board_test_tasks())
+    assert board_test_footer(s) == " Doing has no move to the right"
+    assert board_test_enter(mut s) == .OpenTask(3)
 }
 
 test "refresh keeps a half-typed command and a half-typed dd" {

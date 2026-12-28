@@ -25,6 +25,7 @@ struct SetupScreen {
     name: tui.TextInputState,
     message: str,
     d_pressed: bool,
+    opened_by: u32, // the key that opened the name field, until the next press
 }
 
 fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
@@ -39,6 +40,7 @@ fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
         name: tui.TextInputState.single_line(),
         message: "",
         d_pressed: false,
+        opened_by: 0,
     }
 }
 
@@ -47,29 +49,52 @@ fn SetupScreen.set_message(mut s: SetupScreen, text: str) { s.message = text.clo
 
 fn SetupScreen.on_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
     let .Key { code, mods, kind, .. } = ev else { return .None }
-    if kind == terminal.KEY_RELEASE || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .None }
+    if !board_is_press(ev) { return .None }
+    if board_is_repeat(ev) {
+        let repeats = match s.mode {
+            .Browse => board_is_any_key(ev, "jk"),
+            .Adding | .Renaming => code != s.opened_by && !board_ends_typing(ev),
+            .Discarding => false,
+        }
+        if !repeats { return .None }
+    } else {
+        s.opened_by = 0
+    }
 
-    let had_message = !s.message.is_empty()
+    let had_notice = !setup_notice(s).is_empty()
     s.message = ""
     let action = match s.mode {
-        .Browse => setup_browse_key(mut s, ev, kind == terminal.KEY_REPEAT),
+        .Browse => {
+            let action = setup_browse_key(mut s, ev)
+            if s.mode != .Browse { s.opened_by = code }
+            action
+        },
         .Adding | .Renaming => setup_name_key(mut s, tui.KeyEvent { code, mods, kind }),
         .Discarding => setup_discard_key(mut s, ev),
     }
-    if had_message && action == .None { .Redraw } else { action }
+    if had_notice && action == .None { .Redraw } else { action }
+}
+
+/// Inserts `text` into an open name field, as one line without control codes.
+pub fn SetupScreen.paste(mut s: SetupScreen, text: str) -> SetupAction {
+    if s.mode != .Adding && s.mode != .Renaming { return .None }
+    s.message = ""
+    // Terminals may paste a line break as a bare CR, which cleaning would drop.
+    let _ = s.name.insert(setup_clean(text.replace("\r\n", "\n").replace("\r", "\n")))
+    .Redraw
+}
+
+/// The message to show, or what a first `d` waits for.
+priv fn setup_notice(s: SetupScreen) -> str {
+    if s.message.is_empty() && s.d_pressed { "Press d again to remove" } else { s.message.clone() }
 }
 
 priv fn setup_pressed(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
 
-priv fn setup_browse_key(mut s: SetupScreen, ev: terminal.Event, repeated: bool) -> SetupAction {
-    // Holding a key may keep moving things, but must not remove, tick or open anything twice.
-    let moving = setup_pressed(ev, 'j') || setup_pressed(ev, 'k') || setup_pressed(ev, 'J') || setup_pressed(ev, 'K')
-    if repeated && !moving { return .None }
-
-    if s.d_pressed {
-        s.d_pressed = false
-        return if setup_pressed(ev, 'd') { setup_remove_selected(mut s) } else { .None }
-    }
+priv fn setup_browse_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
+    let had_d = s.d_pressed
+    s.d_pressed = false
+    if had_d && setup_pressed(ev, 'd') { return setup_remove_selected(mut s) }
     if setup_pressed(ev, 'j') { return setup_step(mut s, true) }
     if setup_pressed(ev, 'k') { return setup_step(mut s, false) }
     if setup_pressed(ev, terminal.KEY_TAB) { return setup_switch_side(mut s) }
@@ -91,7 +116,10 @@ priv fn setup_browse_key(mut s: SetupScreen, ev: terminal.Event, repeated: bool)
         s.message = "Press Tab first to change the columns."
         return .Redraw
     }
-    if setup_pressed(ev, 'd') { s.d_pressed = true; return .None }
+    if setup_pressed(ev, 'd') {
+        s.d_pressed = s.selected < s.draft.columns.len()
+        return if s.d_pressed { .Redraw } else { .None }
+    }
     if setup_pressed(ev, 'J') { return setup_reorder(mut s, true) }
     if setup_pressed(ev, 'K') { return setup_reorder(mut s, false) }
     setup_open_name(mut s, setup_pressed(ev, 'r'))
@@ -254,7 +282,7 @@ fn draw_setup<Msg>(s: SetupScreen, width: u16, height: u16, mut v: tui.View<Msg>
     let inner = width - margin.to_u16()
     let cells = inner.to_u64()
 
-    let message = setup_clean(s.message)
+    let message = setup_clean(setup_notice(s))
     let keys = setup_key_rows(s.mode, cells, 6)
     let rows = setup_share_rows(
         height,
@@ -294,8 +322,11 @@ priv fn setup_draw_prompt<Msg>(s: SetupScreen, inner: u16, mut v: tui.View<Msg>)
         v.text("Discard changes? y/n", width: .Fill, height: .fixed(1), foreground: v.theme.warn.foreground, bold: true)
         return
     }
-    let label = if s.mode == .Adding { "New column: " } else { "Rename to: " }
-    let label_width = if inner >= 24 { label.len().to_u16() } else { 0 }
+    let is_adding = s.mode == .Adding
+    let label = if inner >= 24 { if is_adding { "New column: " } else { "Rename to: " } }
+        else if inner >= 10 { if is_adding { "New: " } else { "Name: " } }
+        else { "" }
+    let label_width = label.len().to_u16()
     let name = s.name.clone()
     name.sync_scroll_with(inner - label_width, 1, v.width_method)
     v.row(width: .Fill, height: .fixed(1)) { mut v =>
@@ -345,20 +376,21 @@ priv fn setup_draw_columns<Msg>(s: SetupScreen, width: u16, header: u16, list: u
 priv fn setup_draw_moves<Msg>(s: SetupScreen, width: u16, header: u16, list: u16, mut v: tui.View<Msg>) {
     let count = s.draft.columns.len()
     let from = s.draft.columns.get_cloned(s.selected)
+    let labels = s.draft.labels()
     v.col(width: .fixed(width), height: .Fill) { mut v =>
         if from is .Some(column) && count > 1 {
             if header > 0 {
                 let room = std.num.max(width.to_u64().saturating_sub(28), 6)
-                let name = ui.tokens.fit_with(setup_clean(column.name), room, .Right, v.width_method)
+                let name = ui.tokens.fit_with(labels[s.selected], room, .Right, v.width_method)
                 v.text("  From \"$name\", tasks can move to", width: .Fill, height: .fixed(1), bold: true)
             }
             let first = setup_first_row(s.target, list.to_u64())
             for target in first..std.num.min(count - 1, first + list.to_u64()) {
-                let to = s.draft.columns[setup_target_column(s.selected, target)]
+                let to = setup_target_column(s.selected, target)
                 let active = s.side == .Moves && target == s.target
                 let marker = if active { ">" } else { " " }
-                let tick = if column.next.contains(to.id) { "x" } else { " " }
-                setup_draw_row("$marker [$tick] ${setup_clean(to.name)}", width, active, true, mut v)
+                let tick = if column.next.contains(s.draft.columns[to].id) { "x" } else { " " }
+                setup_draw_row("$marker [$tick] ${labels[to]}", width, active, true, mut v)
             }
         } else {
             v.text("  Press o to add another column.", width: .Fill, height: .fixed(1))
@@ -377,23 +409,27 @@ priv fn setup_draw_row<Msg>(line: str, width: u16, selected: bool, side_active: 
 
 /// `Todo → Doing, Done` for every column that tasks can leave.
 priv fn setup_flow_items(d: SetupDraft) -> Vec<str> {
+    let labels = d.labels()
     let items: Vec<str> = []
-    for column in d.columns {
+    for from in 0..d.columns.len() {
         let names: Vec<str> = []
-        for to in d.columns { if column.next.contains(to.id) { names.push(setup_clean(to.name)) } }
-        if !names.is_empty() { items.push("${setup_clean(column.name)} → ${std.text.join(names, ", ")}") }
+        for to in 0..d.columns.len() {
+            if d.columns[from].next.contains(d.columns[to].id) { names.push(labels[to].clone()) }
+        }
+        if !names.is_empty() { items.push("${labels[from]} → ${std.text.join(names, ", ")}") }
     }
     items
 }
 
 priv fn setup_hint_items(d: SetupDraft) -> Vec<str> {
+    let labels = d.labels()
     let items: Vec<str> = []
     for i in 0..d.columns.len() {
         let problems: Vec<str> = []
         // New tasks start in the first column, so it needs no move into it.
         if i > 0 && !d.can_enter(i) { problems.push("tasks can't enter") }
         if d.columns[i].next.is_empty() { problems.push("tasks can't leave") }
-        if !problems.is_empty() { items.push("${setup_clean(d.columns[i].name)}: ${std.text.join(problems, ", ")}") }
+        if !problems.is_empty() { items.push("${labels[i]}: ${std.text.join(problems, ", ")}") }
     }
     items
 }

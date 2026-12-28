@@ -22,7 +22,7 @@ priv enum BoardPrompt {
     Closed,
     Command { text: str },
     Delete { id: u64 },
-    Move { id: u64, targets: Vec<core.Column>, at: u64 },
+    Move { id: u64, side: BoardSide, targets: Vec<core.Column>, at: u64 },
 }
 
 @derive(Copy)
@@ -36,18 +36,21 @@ pub struct BoardScreen {
     priv prompt: BoardPrompt,
     priv message: str,
     priv pending: u32, // a `g` or `d` waiting for its second key, else 0
+    priv opened_by: u32, // the key that opened the command line, until the next press
 }
 
 pub fn BoardScreen.new(board: core.Board, tasks: Vec<core.Task>) -> BoardScreen {
     BoardScreen {
         board: board.clone(), tasks: tasks.clone(), column: 0, row: 0,
-        prompt: .Closed, message: "", pending: 0,
+        prompt: .Closed, message: "", pending: 0, opened_by: 0,
     }
 }
 
 /// Shows newer data. The selection follows its task, or goes to the nearest one left in the column.
+/// If the column itself is gone, it goes to the nearest column with tasks.
 pub fn BoardScreen.refresh(mut s: BoardScreen, board: core.Board, tasks: Vec<core.Task>) {
     let old_column = board_column_id(s)
+    let old_selected = board_selected_id(s)
     let old_ids: Vec<u64> = []
     for i in board_column_tasks(s, s.column) { old_ids.push(s.tasks[i].id) }
     let prompt_task: Option<u64> = match s.prompt {
@@ -61,12 +64,32 @@ pub fn BoardScreen.refresh(mut s: BoardScreen, board: core.Board, tasks: Vec<cor
     s.tasks = tasks.clone()
     board_restore_selection(mut s, old_column, old_ids)
 
+    let selected = board_selected_id(s)
+    // A second `d` must not reach another task than the first.
+    if s.pending == 'd' && selected != old_selected { s.pending = 0 }
     if prompt_task is .Some(id) {
-        if board_task_index(s, id) is .None {
+        if selected != prompt_task {
             s.prompt = .Closed
-            s.message = "\"$prompt_summary\" was deleted"
+            let is_deleted = board_task_index(s, id) is .None
+            s.message = "\"$prompt_summary\" ${if is_deleted { "was deleted" } else { "is no longer on the board" }}"
         }
     }
+    board_refresh_picker(mut s)
+}
+
+/// Gives an open move picker the moves allowed now, keeping the chosen column if it is still one.
+priv fn board_refresh_picker(mut s: BoardScreen) {
+    let .Move { id, side, targets: old_targets, at: old_at } = s.prompt else { return }
+    let chosen = old_targets[old_at].id.clone()
+    let targets = board_move_targets(s, side)
+    if targets.is_empty() {
+        s.prompt = .Closed
+        s.message = board_no_move(s, side)
+        return
+    }
+    let at = std.num.min(old_at, targets.len() - 1)
+    for i in 0..targets.len() { if targets[i].id == chosen { at = i } }
+    s.prompt = .Move { id, side, targets, at }
 }
 
 pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
@@ -81,14 +104,28 @@ pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
 pub fn BoardScreen.set_message(mut s: BoardScreen, text: str) { s.message = text.clone() }
 
 pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction {
+    let .Key { code, .. } = ev else { return .None }
     if !board_is_press(ev) { return .None }
+    if board_is_repeat(ev) {
+        let repeats = match s.prompt {
+            .Closed => board_is_any_key(ev, "hjklG"),
+            .Command(_) => code != s.opened_by && !board_ends_typing(ev),
+            .Delete(_) => false,
+            .Move { .. } => board_is_any_key(ev, "jk"),
+        }
+        if !repeats { return .None }
+    } else {
+        s.opened_by = 0
+    }
+
     let prompt = std.mem.replace(mut s.prompt, BoardPrompt.Closed)
     match move prompt {
         .Closed => {
-            let had_message = !s.message.is_empty()
+            let had_notice = !board_notice(s).is_empty()
             s.message = ""
             let action = board_on_plain_key(mut s, ev)
-            if had_message && action == .None { .Redraw } else { action }
+            if s.prompt is .Command(_) { s.opened_by = code }
+            if had_notice && action == .None { .Redraw } else { action }
         },
         .Command(text) => board_on_command_key(mut s, move text, ev),
         .Delete(id) => {
@@ -97,14 +134,38 @@ pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction
             s.prompt = .Delete(id)
             .None
         },
-        .Move { id, targets, at } => board_on_picker_key(mut s, id, move targets, at, ev),
+        .Move { id, side, targets, at } => board_on_picker_key(mut s, id, side, move targets, at, ev),
     }
 }
 
-/// Whether `ev` is a key press or repeat for the screens; Ctrl-C belongs to the terminal loop.
+/// Whether `ev` is a key press or repeat for the screens. Ctrl-C belongs to the terminal loop, and
+/// Shift, Ctrl and the like mean nothing alone.
 priv fn board_is_press(ev: terminal.Event) -> bool {
-    let .Key { kind, .. } = ev else { return false }
-    kind != terminal.KEY_RELEASE && !tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+    let .Key { code, kind, .. } = ev else { return false }
+    // The numbers the Kitty protocol gives to the lock keys and to the modifier keys.
+    let is_modifier = (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454)
+    kind != terminal.KEY_RELEASE && !is_modifier && !tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+}
+
+/// Whether `ev` comes from holding a key. Only moving, scrolling and typing may use it.
+priv fn board_is_repeat(ev: terminal.Event) -> bool {
+    if ev is .Key { kind, .. } { kind == terminal.KEY_REPEAT } else { false }
+}
+
+priv fn board_is_any_key(ev: terminal.Event, keys: str) -> bool {
+    for key: u32 in keys.chars() { if board_key_is(ev, key) { return true } }
+    false
+}
+
+/// Whether `ev` accepts or cancels a line being typed.
+priv fn board_ends_typing(ev: terminal.Event) -> bool {
+    let .Key { code, .. } = ev else { return false }
+    code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE
+}
+
+/// The text on the last line instead of the status: a message, or what a first `d` waits for.
+priv fn board_notice(s: BoardScreen) -> str {
+    if s.message.is_empty() && s.pending == 'd' { "Press d again to delete" } else { s.message.clone() }
 }
 
 /// Whether `ev` types `code`. Symbols such as `:` may arrive with or without Shift.
@@ -118,19 +179,13 @@ priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardActio
     let pending = s.pending
     s.pending = 0
     let selected = board_selected_id(s)
-    if pending != 0 {
-        if !board_key_is(ev, pending) { return .None }
-        if pending == 'g' {
-            s.row = 0
-            return .Redraw
-        }
-        let .Some(id) = selected else { return .None }
-        s.prompt = .Delete(id)
+    if pending == 'g' {
+        if !board_key_is(ev, 'g') { return .None }
+        s.row = 0
         return .Redraw
     }
 
     if board_key_is(ev, 'g') { s.pending = 'g'; return .None }
-    if board_key_is(ev, 'd') { s.pending = 'd'; return .None }
     if board_key_is(ev, 'h') { return board_go_to(mut s, s.column.saturating_sub(1), s.row) }
     if board_key_is(ev, 'l') { return board_go_to(mut s, s.column + 1, s.row) }
     if board_key_is(ev, 'j') { return board_go_to(mut s, s.column, s.row + 1) }
@@ -142,6 +197,10 @@ priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardActio
     if board_key_is(ev, ':') { s.prompt = .Command(""); return .Redraw }
 
     let .Some(id) = selected else { return .None }
+    if board_key_is(ev, 'd') {
+        if pending == 'd' { s.prompt = .Delete(id) } else { s.pending = 'd' }
+        return .Redraw
+    }
     if board_key_is(ev, 'H') { return board_start_move(mut s, id, .Left) }
     if board_key_is(ev, 'L') { return board_start_move(mut s, id, .Right) }
     if board_key_is(ev, 'e') { return .EditTask(id) }
@@ -171,30 +230,40 @@ priv fn board_on_command_key(mut s: BoardScreen, move text: str, ev: terminal.Ev
     .Redraw
 }
 
-priv fn board_on_picker_key(mut s: BoardScreen, id: u64, move targets: Vec<core.Column>, at: u64, ev: terminal.Event) -> BoardAction {
+priv fn board_on_picker_key(mut s: BoardScreen, id: u64, side: BoardSide, move targets: Vec<core.Column>, at: u64, ev: terminal.Event) -> BoardAction {
     if board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
     if board_key_is(ev, terminal.KEY_ENTER) { return .MoveTask { id, column: targets[at].id.clone() } }
     let last = targets.len() - 1
     let next = if board_key_is(ev, 'j') { std.num.min(at + 1, last) } else if board_key_is(ev, 'k') { at.saturating_sub(1) } else { at }
-    s.prompt = .Move { id, targets, at: next }
+    s.prompt = .Move { id, side, targets, at: next }
     if next == at { .None } else { .Redraw }
 }
 
 priv fn board_start_move(mut s: BoardScreen, id: u64, side: BoardSide) -> BoardAction {
+    let targets = board_move_targets(s, side)
+    if targets.is_empty() {
+        s.message = board_no_move(s, side)
+        return .Redraw
+    }
+    if targets.len() == 1 { return .MoveTask { id, column: targets[0].id.clone() } }
+    s.prompt = .Move { id, side, targets, at: 0 }
+    .Redraw
+}
+
+/// The columns on `side` of the selected one that its tasks may move to.
+priv fn board_move_targets(s: BoardScreen, side: BoardSide) -> Vec<core.Column> {
     let allowed = core.allowed_moves(s.board, board_column_id(s))
     let targets: Vec<core.Column> = []
     for i in 0..s.board.columns.len() {
         let on_side = match side { .Left => i < s.column, .Right => i > s.column }
         if on_side && allowed.contains(s.board.columns[i].id) { targets.push(s.board.columns[i].clone()) }
     }
-    if targets.is_empty() {
-        let side_name = match side { .Left => "left", .Right => "right" }
-        s.message = "${s.board.columns[s.column].name} has no move to the $side_name"
-        return .Redraw
-    }
-    if targets.len() == 1 { return .MoveTask { id, column: targets[0].id.clone() } }
-    s.prompt = .Move { id, targets, at: 0 }
-    .Redraw
+    targets
+}
+
+priv fn board_no_move(s: BoardScreen, side: BoardSide) -> str {
+    let side_name = match side { .Left => "left", .Right => "right" }
+    "${s.board.columns[s.column].name} has no move to the $side_name"
 }
 
 /// Selects the closest existing column and row.
@@ -208,12 +277,14 @@ priv fn board_go_to(mut s: BoardScreen, column: u64, row: u64) -> BoardAction {
 priv fn board_restore_selection(mut s: BoardScreen, old_column: str, old_ids: Vec<u64>) {
     let old_row = s.row
     if old_row < old_ids.len() {
-        if board_task_index(s, old_ids[old_row]) is .Some(_) {
-            s.select_task(old_ids[old_row])
-            return
-        }
+        s.select_task(old_ids[old_row])
+        if board_selected_id(s) == .Some(old_ids[old_row]) { return }
     }
-    let _ = board_go_to(mut s, board_column_index(s, old_column) ?? s.column, old_row)
+    let .Some(column) = board_column_index(s, old_column) else {
+        let _ = board_go_to(mut s, board_nearest_filled_column(s), old_row)
+        return
+    }
+    let _ = board_go_to(mut s, column, old_row)
     for distance in 1..=old_ids.len() {
         for candidate in [old_row + distance, old_row.wrapping_sub(distance)] {
             if candidate >= old_ids.len() { continue }
@@ -224,6 +295,16 @@ priv fn board_restore_selection(mut s: BoardScreen, old_column: str, old_ids: Ve
             }
         }
     }
+}
+
+/// The column with tasks nearest to the selected position, or that position if no column has any.
+priv fn board_nearest_filled_column(s: BoardScreen) -> u64 {
+    for distance in 0..=s.board.columns.len() {
+        for candidate in [s.column + distance, s.column.wrapping_sub(distance)] {
+            if !board_column_tasks(s, candidate).is_empty() { return candidate }
+        }
+    }
+    s.column
 }
 
 priv fn board_column_id(s: BoardScreen) -> str {
@@ -287,20 +368,32 @@ pub fn draw_board<Msg>(s: BoardScreen, status: str, width: u16, height: u16, mut
     }
 }
 
-/// One line, or more for a long message, whose end may hold the path of a kept file.
+/// One line, or more for a long message.
 priv fn board_footer_height(s: BoardScreen, width: u16, height: u16, method: ui.tokens.WidthMethod) -> u16 {
     if !(s.prompt is .Closed) { return 1 }
-    if s.message.is_empty() { return if height > 1 { 1 } else { 0 } }
-    let message = board_line(s.message)
-    let text_width = (width - board_indent(width)).to_u64()
-    let room: u64 = if height > 3 { (height - 2).to_u64() } else { 1 }
-    let lines = 0u64
+    let notice = board_line(board_notice(s))
+    if notice.is_empty() { return if height > 1 { 1 } else { 0 } }
+    let lines = board_line_starts(notice, width - board_indent(width), method).len()
+    let room: u16 = if height > 3 { height - 2 } else { 1 }
+    std.num.min(lines, room.to_u64()).to_u16()
+}
+
+/// Where each line of `text` starts when wrapped at `width` cells.
+priv fn board_line_starts(text: str, width: u16, method: ui.tokens.WidthMethod) -> Vec<u64> {
+    let starts: Vec<u64> = []
     let at = 0u64
-    while at < message.len() && lines < room {
-        at = ui.tokens.wrap_break_with(message, at, message.len(), text_width, method).next
-        lines += 1
+    while at < text.len() {
+        starts.push(at)
+        at = ui.tokens.wrap_break_with(text, at, text.len(), width.to_u64(), method).next
     }
-    std.num.max(lines, 1).to_u16()
+    starts
+}
+
+/// The last `height` lines of `text`, because a message may end in the path of a kept file.
+priv fn board_last_lines(text: str, width: u16, height: u16, method: ui.tokens.WidthMethod) -> str {
+    let starts = board_line_starts(text, width, method)
+    let hidden = starts.len().saturating_sub(height.to_u64())
+    if hidden == 0 { text.clone() } else { text[starts[hidden]..text.len()].clone() }
 }
 
 priv fn board_draw_columns<Msg>(s: BoardScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
@@ -385,9 +478,11 @@ priv fn board_draw_footer<Msg>(s: BoardScreen, status: str, width: u16, height: 
             .Delete(id) => board_draw_question("Delete \"", board_summary(s, id), "\"? y/n", text_width, mut v),
             .Move { targets, at, .. } => board_draw_question("Move to ", targets[at].name, "? j/k Enter Esc", text_width, mut v),
             .Closed => {
-                if !s.message.is_empty() {
+                let notice = board_line(board_notice(s))
+                if !notice.is_empty() {
                     let ink = theme.warn.foreground
-                    v.text(board_line(s.message), width: .Fixed(text_width), height: .Fixed(height), wrap: true, foreground: ink)
+                    let lines = board_last_lines(notice, text_width, height, method)
+                    v.text(lines, width: .Fixed(text_width), height: .Fixed(height), wrap: true, foreground: ink)
                     return
                 }
                 let line = board_line(status)

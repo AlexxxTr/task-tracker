@@ -54,7 +54,8 @@ priv fn md_push_untrusted(mut to: MdText, bytes: [u8], style: tui.Style) {
     md_push(mut to, std.bytes.Bytes.into_str_lossy(move clean), style)
 }
 
-/// A quote or list item around the current block. `first` starts its first line, `rest` the others.
+/// A quote or list item around the current block. `first` starts its first line, `rest` the others;
+/// they differ only for a list item, whose marker says something that must not get lost.
 priv struct MdFrame {
     first: str,
     rest: str,
@@ -167,7 +168,8 @@ priv fn md_gap(mut page: MdPage) {
 }
 
 /// The innermost frames that fit in half the width, as the first one's index and their cells.
-/// The outer ones aren't drawn, so that deep nesting leaves room for text.
+/// The outer ones aren't drawn, so that deep nesting leaves room for text; `md_start_line` gives
+/// their list markers a line of their own.
 priv fn md_drawn_frames(page: MdPage) -> (u64, u64) {
     let limit = page.width - std.num.max<u64>(page.width / 2, 1)
     let first = page.frames.len()
@@ -186,8 +188,9 @@ priv fn md_room(page: MdPage) -> u64 {
 }
 
 priv fn md_start_line(mut page: MdPage) {
-    if !page.out.runs.is_empty() { md_push(mut page.out, "\n", tui.Style {}) }
     let (first, _) = md_drawn_frames(page)
+    md_draw_lost_markers(mut page, first)
+    if !page.out.runs.is_empty() { md_push(mut page.out, "\n", tui.Style {}) }
     for i in first..page.frames.len() {
         let frame = page.frames[i]
         md_push(mut page.out, if frame.started { frame.rest } else { frame.first }, page.ink.quiet)
@@ -198,6 +201,23 @@ priv fn md_start_line(mut page: MdPage) {
         page.frames[i].started = true
     }
     page.fresh = false
+}
+
+/// Draws the markers of the list items that start here outside the first drawn frame.
+priv fn md_draw_lost_markers(mut page: MdPage, first_drawn: u64) {
+    let markers = ""
+    for i in 0..first_drawn {
+        let frame = page.frames[i]
+        if !frame.started && frame.first != frame.rest { markers.push(frame.first) }
+    }
+    let text = markers.trim()
+    let at: u64 = 0
+    while at < text.len() {
+        let line = ui.tokens.wrap_break_with(text, at, text.len(), page.width, page.method)
+        if !page.out.runs.is_empty() { md_push(mut page.out, "\n", tui.Style {}) }
+        md_push(mut page.out, text[at..line.end], page.ink.quiet)
+        at = line.next
+    }
 }
 
 /// Draws `text` in lines that fit. With `verbatim`, a line is only cut where it is full, so no

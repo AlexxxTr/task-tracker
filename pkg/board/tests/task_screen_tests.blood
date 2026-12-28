@@ -104,6 +104,33 @@ test "e edits, q and Esc go back" {
     assert task_test_type(mut s, "x") == .None
 }
 
+test "holding a key scrolls but doesn't repeat an action" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    task_test_key(mut s, 'j', 0, terminal.KEY_REPEAT)
+    task_test_key(mut s, 'j', 0, terminal.KEY_REPEAT)
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " line 0")
+    task_test_type(mut s, "g")
+    task_test_key(mut s, 'g', 0, terminal.KEY_REPEAT)
+    task_test_type(mut s, "g")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+    task_test_type(mut s, "jj")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " line 0")
+    let commands: Vec<u32> = ['q', 'e', terminal.KEY_ESCAPE]
+    for code in commands {
+        assert task_test_key(mut s, code, 0, terminal.KEY_REPEAT) == .None
+    }
+}
+
+test "modifier keys alone change nothing in the task view" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    task_test_type(mut s, "Gg")
+    assert task_test_key(mut s, 57441, terminal.MOD_SHIFT, terminal.KEY_PRESS) == .None
+    task_test_type(mut s, "g")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+}
+
 test "releases and Ctrl-C are ignored in the task view" {
     let s = task_test_screen("Fix login")
     assert task_test_key(mut s, 'q', 0, terminal.KEY_RELEASE) == .None
