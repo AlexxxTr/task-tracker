@@ -124,6 +124,29 @@ test "a due date is stored from the board and the task view, counting from the s
     }
 }
 
+test "a command typed while its task is deleted reaches no other task" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let first = api.TrackerApi.create_task(app_test_draft("One"))?.id
+            let second = api.TrackerApi.create_task(app_test_draft("Two"))?
+            let a = App.open("")
+            app_type(mut a, "\n:s")
+            api.TrackerApi.delete_task(first)?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "Todo (1)") && app_shows(mut a, ":s█")
+            assert app_type(mut a, "et due_date +1d") == .Redraw
+            assert app_shows(mut a, ":set due_date +1d█")
+            app_type(mut a, "\n")
+            assert app_shows(mut a, "Nothing changed: the task is no longer on the board")
+            assert api.TrackerApi.list_tasks()? == [second]
+        }
+    }
+}
+
 test "an edit starts from the newest text and is stored" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-app")?

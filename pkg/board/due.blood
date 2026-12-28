@@ -2,7 +2,7 @@ namespace board
 
 /// Days before the due date from which a task warns.
 priv const DUE_WARNING_DAYS: i64 = 3
-/// From this many days away a date needs its year.
+/// Further away than this, a date needs its year.
 priv const DUE_NEAR_DAYS: i64 = 300
 
 /// A due date in words, and the colour that warns for it.
@@ -24,17 +24,18 @@ priv fn due_color(days: i64) -> Option<tui.Color> {
     .Some(tui.Color.hex(match days { 3 => 0xf2a33a, 2 => 0xf2803a, 1 => 0xef5f3a, _ => 0xf03a3a }))
 }
 
-/// For a card, in at most `width` cells if that is possible without cutting the date. A finished
-/// task has only its date.
+/// For a card. Without room for it in `width` cells, the word "Due" is left out. A finished task has
+/// only its date.
 priv fn due_card_note(task: core.Task, today: std.time.Date, is_finished: bool, width: u64) -> DueNote {
     let (.Some(date), .Some(days)) = (core.due_on(task), due_days(task, today)) else { return DueNote {} }
-    let is_near = days < DUE_NEAR_DAYS && days > -DUE_NEAR_DAYS
+    let is_near = days <= DUE_NEAR_DAYS && days >= -DUE_NEAR_DAYS
     let short = if is_near { due_short(date) } else { "${due_short(date)} ${date.year}" }
-    let plain = if short.len() + 4 <= width { "Due $short" } else { short }
+    let due = if short.len() + 4 <= width { "Due " } else { "" }
+    let plain = "$due$short"
     if is_finished { return DueNote { text: plain } }
     let text = match days {
-        0 => "Due today",
-        1 => "Due tomorrow",
+        0 => if width >= 9 { "Due today" } else { "today" },
+        1 => if width >= 12 { "Due tomorrow" } else { "tomorrow" },
         _ => if days < 0 { due_late(days) } else { plain },
     }
     DueNote { text, color: due_color(days) }

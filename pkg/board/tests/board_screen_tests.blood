@@ -151,6 +151,8 @@ test "a card says when it is due" {
         ("2027-01-15", "Due 15 Jan"),
         ("2027-01-02", "Due 2 Jan"),
         ("2028-01-15", "Due 15 Jan 2028"),
+        ("2027-10-24", "Due 24 Oct"),
+        ("2027-10-25", "Due 25 Oct 2027"),
         ("2026-12-29", "Due tomorrow"),
         ("2026-12-28", "Due today"),
         ("2026-12-27", "1 day late"),
@@ -159,7 +161,7 @@ test "a card says when it is due" {
     for (date, shown) in cases {
         let app = board_test_app(board_test_due("todo", date), 71, 14)
         assert app.row(3).starts_with(" ┃ Task 1            ┃")
-        assert app.row(4).starts_with(" ┃ $shown ")
+        assert app.row(4).starts_with(" ┃ $shown  ")
         assert app.row(5).starts_with(" ┗")
     }
     // Four columns leave 14 cells.
@@ -176,6 +178,12 @@ test "a card without a due date in a described task keeps its height" {
     assert app.row(6).starts_with(" ┃ Due 15 Jan        ┃")
     assert app.row(9).starts_with(" │ Plain ")
     assert app.row(10).starts_with(" ╰")
+}
+
+test "a narrow card leaves out the word Due before it cuts the date" {
+    for (date, shown) in [("2026-12-29", "tomorrow"), ("2027-01-15", "15 Jan"), ("2027-01-05", "Due 5 Jan")] {
+        assert board_test_app(board_test_due("todo", date), 15, 14).contains("┃ $shown")
+    }
 }
 
 /// The colours of the outline and of the last line of the only card on the board.

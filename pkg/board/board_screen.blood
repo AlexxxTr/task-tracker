@@ -105,6 +105,12 @@ pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
     for row in 0..tasks.len() { if tasks[row] == index { s.row = row } }
 }
 
+/// Goes on with a command line that was opened for task `id` on another screen. If that task isn't the
+/// selected one, the command changes nothing.
+fn BoardScreen.resume_command(mut s: BoardScreen, text: str, id: u64) {
+    s.prompt = .Command { text: text.clone(), id: .Some(id) }
+}
+
 /// Shows `text` on the last line until the next key; an open prompt goes first.
 pub fn BoardScreen.set_message(mut s: BoardScreen, text: str) {
     s.message = text.clone()

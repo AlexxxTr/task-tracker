@@ -172,12 +172,15 @@ priv fn App.reload(mut a: App) -> bool needs { api.TrackerApi } {
     let .Task(view) = a.screen else { return true }
     let old = view.task.clone()
     let unread = view.message.clone()
+    let typed = view.command.clone()
     let found = data.tasks.find_index { task => task.id == old.id }
     if found is .Some(at) {
         app_show_task(mut a, data.tasks[at])
         return true
     }
     a.screen = .Board
+    // The next keys belong to that line; as keys of the board they would change another task.
+    if typed is .Some(text) { a.board.resume_command(text, old.id) }
     // The view's message may say why a text wasn't saved, and end in its path.
     let rest = if unread.is_empty() { "" } else { ". $unread" }
     app_tell(mut a, "\"${old.summary}\" was deleted$rest")
