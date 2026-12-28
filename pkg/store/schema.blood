@@ -2,6 +2,7 @@ namespace store
 
 /// Creates the folder, file and tables where they are missing. Call it before using `Sqlite`.
 pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    make_folder(path)?
     // The file remembers WAL mode, so later connections use it too.
     let db = open_with(path, "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?
     defer bsqlite.Database.close(move db)
@@ -12,6 +13,26 @@ pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fa
         int(board.version), json(board.columns),
     ])?
     commit(mut db)?
+}
+
+/// Creates the folder of the file at `path`. `bsqlite` would too, but it doesn't say why it failed.
+priv fn make_folder(path: str) needs { std.sys.Fs } fails { api.Error } {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { return }
+    try { std.sys.Fs.make_dir_all(folder)? } catch {
+        std.sys.IoError { kind, .. } => fail api.Error.Unavailable {
+            reason: "The database folder can't be created: ${folder_problem(kind)}",
+        }
+    }
+}
+
+priv fn folder_problem(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "permission denied",
+        .Exists | .NotDir => "a file is in the way",
+        .Other { code } => std.os.Errno { code }.message(),
+        _ => "unexpected error",
+    }
 }
 
 // One row. The columns are JSON because they are always read and replaced together.

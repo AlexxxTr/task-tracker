@@ -96,3 +96,19 @@ test "a summary is one line with text" {
     assert summary_refusal("Fix\rlogin") == "The summary must be one line"
     assert summary_refusal("Fix login\n") == "The summary must be one line"
 }
+
+test "Unicode spaces and invisible characters alone are blank" {
+    for blank in ["\u{a0}", "\u{3000}", "\u{200b}", "\u{feff}", "\u{b}", "\u{c}", " \u{2003}\t\u{200b} "] {
+        assert summary_refusal(blank) == "The summary can't be empty"
+        assert columns_refusal([column("a", blank, [])]) == "A column name can't be empty"
+    }
+    validate_summary("\u{a0}Fix\u{3000}login\u{200b}")?
+}
+
+test "Unicode line breaks are line breaks" {
+    for line_break in ["\u{85}", "\u{2028}", "\u{2029}"] {
+        assert summary_refusal("Fix${line_break}login") == "The summary must be one line"
+        assert summary_refusal("Fix login$line_break") == "The summary must be one line"
+        assert columns_refusal([column("a", "One${line_break}Two", [])]) == "A column name must be one line"
+    }
+}

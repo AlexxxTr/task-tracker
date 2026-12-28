@@ -59,3 +59,16 @@ test "a formatted draft reads back unchanged" {
         assert parse_task_file(format_task_file(d))? == .Some(d.clone())
     }
 }
+
+test "a file of Unicode spaces and line breaks holds no task" {
+    assert parse_task_file("\u{a0}\n\u{3000}\u{200b}\u{2028}\n")? == .None
+}
+
+test "a first line of Unicode spaces is refused" {
+    assert file_refusal("\u{a0}\u{200b}\nFix login\n") == "The first line must be the summary"
+}
+
+test "a Unicode line break in the summary is refused and in the description is kept" {
+    assert file_refusal("Fix\u{2028}login\n") == "The summary must be one line"
+    assert parse_task_file("Fix login\n\none\u{2028}two\n")? == .Some(draft("Fix login", "one\u{2028}two\n"))
+}

@@ -14,6 +14,11 @@ fn raw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(sql)?
 }
 
+/// The reason of an `Unavailable` result, or "" for any other result.
+fn unavailable_reason<T>(result: Result<T, api.Error>) -> str {
+    if result is .Err(.Unavailable { reason }) { reason.clone() } else { "" }
+}
+
 test "a first run gives the default board and no tasks" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-store")?
@@ -254,10 +259,28 @@ test "a folder that can't be created is unavailable" {
         defer dir.close() ?? ()
         std.sys.write_text(dir.join("file")?, "not a folder")?
         let path = dir.join("file/tracker.db")?
-        assert (try prepare(path)) is .Err(.Unavailable { .. })
+        assert unavailable_reason(try prepare(path)) == "The database folder can't be created: a file is in the way"
         provide { Sqlite(path) } {
-            assert (try api.TrackerApi.list_tasks()) is .Err(.Unavailable { .. })
-            assert (try api.TrackerApi.create_task(draft("x"))) is .Err(.Unavailable { .. })
+            let advice = "check that its folder exists and is writable"
+            assert unavailable_reason(try api.TrackerApi.list_tasks()).contains(advice)
+            assert unavailable_reason(try api.TrackerApi.create_task(draft("x"))).contains(advice)
+        }
+    }
+}
+
+/// The machine's files, except that no folder may be created.
+priv layer NoNewFolders: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}
+
+test "a folder without permission to create it is reported without its path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("new/tracker.db")?
+        provide { NoNewFolders } {
+            assert unavailable_reason(try prepare(path)) == "The database folder can't be created: permission denied"
         }
     }
 }
@@ -286,12 +309,45 @@ test "a damaged row is unavailable, not a trap" {
         prepare(path)?
         provide { Sqlite(path) } {
             let _ = api.TrackerApi.create_task(draft("x"))?
-            raw_exec(path, "UPDATE tasks SET version = -1")?
-            assert (try api.TrackerApi.get_task(1)) is .Err(.Unavailable { .. })
+            let _ = api.TrackerApi.create_task(draft("y"))?
+            raw_exec(path, "UPDATE tasks SET version = -1 WHERE id = 2")?
+            let bad_task = "The task database has damaged data in task 2"
+            assert unavailable_reason(try api.TrackerApi.get_task(2)) == bad_task
+            assert unavailable_reason(try api.TrackerApi.list_tasks()) == bad_task
+            let bad_board = "The task database has damaged data in the board"
             raw_exec(path, "UPDATE board SET columns = '[]'")?
-            assert (try api.TrackerApi.create_task(draft("y"))) is .Err(.Unavailable { .. })
+            assert unavailable_reason(try api.TrackerApi.create_task(draft("z"))) == bad_board
             raw_exec(path, "UPDATE board SET columns = 'nonsense'")?
-            assert (try api.TrackerApi.get_board()) is .Err(.Unavailable { .. })
+            assert unavailable_reason(try api.TrackerApi.get_board()) == bad_board
+            raw_exec(path, "DELETE FROM board")?
+            assert unavailable_reason(try api.TrackerApi.get_board()) == bad_board
+        }
+    }
+}
+
+test "a version at the maximum refuses the change and stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        provide { Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(draft("Old"))?
+            raw_exec(path, "UPDATE tasks SET version = 9223372036854775807")?
+            raw_exec(path, "UPDATE board SET version = 9223372036854775807")?
+            let task = api.TrackerApi.get_task(1)?
+            let board = api.TrackerApi.get_board()?
+
+            let edit = core.TaskEdit { version: task.version, summary: "New", description: "" }
+            let full = "Task 1 can't change any more: its version is at the maximum"
+            assert unavailable_reason(try api.TrackerApi.edit_task(1, edit)) == full
+            assert unavailable_reason(try api.TrackerApi.move_task(1, core.MoveTo { column: "doing" })) == full
+            let board_edit = core.BoardEdit { version: board.version, columns: board.columns.clone() }
+            assert unavailable_reason(try api.TrackerApi.replace_board(board_edit))
+                == "The board can't change any more: its version is at the maximum"
+
+            assert api.TrackerApi.get_task(1)? == task
+            assert api.TrackerApi.get_board()? == board
         }
     }
 }

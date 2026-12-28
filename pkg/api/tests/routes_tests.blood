@@ -130,11 +130,20 @@ test "a reason belongs to its own request" {
     }
 }
 
-test "deeply nested JSON is refused" {
-    let body = r#"{"version":1,"columns":"#
-    for _ in 0..100000 { body.push("[") }
+/// A valid board edit with an unknown field that holds `depth` nested lists.
+priv fn board_edit_with_nesting(depth: u64) -> str {
+    let body = r#"{"version":1,"columns":[],"extra":"#
+    for _ in 0..depth { body.push("[") }
+    for _ in 0..depth { body.push("]") }
+    body.push("}")
+    body
+}
+
+test "JSON nested too deeply is refused, even in an unknown field" {
     provide { FakeTracker, JsonErrors, LocalOnly } {
-        assert http.call_req(http.TestReq.put("/board").body_json(body)).status == 422
+        assert http.call_req(http.TestReq.put("/board").body_json(board_edit_with_nesting(100))).status == 200
+        assert http.call_req(http.TestReq.put("/board").body_json(board_edit_with_nesting(200))).status == 422
+        assert http.call_req(http.TestReq.put("/board").body_json(board_edit_with_nesting(100000))).status == 422
     }
 }
 
@@ -211,5 +220,48 @@ test "Ctrl-C and SIGTERM stop the server" {
             }
             assert std.sys.Signals.Test.open_count() == 0
         }
+    }
+}
+
+@timeout(ms: 20000)
+test "cancelling closes a connection that is still open" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, FakeTracker,
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        scope {
+            let server = fork { serve(listener)? }
+            defer std.tasks.Task.cancel(move server)
+            std.sys.Net.send(peer, "GET /board HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+            let answer = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut answer, 4096)? > 0
+            assert answer.to_str()?.starts_with("HTTP/1.1 200 OK\r\n")
+        }
+        // This ends only once the server has closed its side.
+        let rest = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(peer, mut rest, 4096)? > 0 { }
+    }
+}
+
+@timeout(ms: 20000)
+test "cancelling a server that waits for signals stops it and its signal watch" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks, FakeTracker,
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_on_signals(listener)? }
+            defer std.tasks.Task.cancel(move server)
+            assert ask(port, GET_BOARD)?.starts_with("HTTP/1.1 200 OK\r\n")
+            assert std.sys.Signals.Test.open_count() == 1
+        }
+        assert std.sys.Signals.Test.open_count() == 0
     }
 }

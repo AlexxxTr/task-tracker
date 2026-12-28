@@ -164,11 +164,16 @@ test "a failed commit is reported and not tried again" {
         let path = dir.join("tracker.db")?
         prepare(path)?
         provide { FailingSync, Sqlite(path) } {
-            let failed = try api.TrackerApi.create_task(core.TaskDraft { summary: "Once", description: "" })
-            assert failed is .Err(.Unavailable { reason }) && reason.starts_with("Saving failed")
+            let failed = try api.TrackerApi.create_task(core.TaskDraft { summary: "Once", description: "Whole" })
+            assert failed is .Err(.Unavailable { reason }) && reason.starts_with("Saving failed") && !reason.contains("/")
         }
         provide { Sqlite(path) } {
-            assert api.TrackerApi.list_tasks()?.len() <= 1
+            let kept = api.TrackerApi.list_tasks()?
+            assert kept.len() <= 1
+            for task in kept {
+                assert task.summary == "Once" && task.description == "Whole"
+                assert task.column == "todo" && task.version == 1
+            }
             let _ = api.TrackerApi.create_task(core.TaskDraft { summary: "Next", description: "" })?
         }
         assert integrity(path)? == "ok"

@@ -1,12 +1,14 @@
 namespace api
 
-/// Refuses requests that a web page could have caused: those whose `Host` or `Origin` isn't this
-/// computer. There is no login, so this is what keeps web pages away from the tasks.
+/// Answers 403 unless `Host` names this computer (`localhost`, `127.0.0.1` or `[::1]`, any port) and
+/// the request has either one `Origin`, an http or https one on this computer, or no `Origin` and no
+/// `Sec-Fetch-Site: cross-site`. There is no login, so this is what keeps other sites' pages away from
+/// the tasks. Programs and web pages served from this computer pass.
 pub layer LocalOnly: http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if has_local_host(req) && has_no_foreign_origin(req) {
+        if has_local_host(req) && has_allowed_origin(req) {
             http.App.handle(mut req)
         } else {
             error_response(403, "Only this computer may use this API")
@@ -20,10 +22,25 @@ priv fn has_local_host(req: http.Request) -> bool {
     is_local_authority(span_bytes(rx, host))
 }
 
-priv fn has_no_foreign_origin(req: http.Request) -> bool {
+priv fn has_allowed_origin(req: http.Request) -> bool {
     let rx = req.rx.view_of()
-    let origin = http.header(rx, req.head, "Origin") ?? return true
-    is_local_origin(span_bytes(rx, origin))
+    let origin = http.header(rx, req.head, "Origin") ?? return !is_cross_site(req)
+    is_local_origin(span_bytes(rx, origin)) && !has_origin_after(req, origin)
+}
+
+/// Whether the browser says that another site's page made this request, for example with an image tag.
+priv fn is_cross_site(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    let span = http.header(rx, req.head, "Sec-Fetch-Site") ?? return false
+    let site = span_bytes(rx, span)
+    site.len() == "cross-site".len() && starts_with_ignoring_case(site, "cross-site")
+}
+
+/// Whether another `Origin` header follows the one with the value `first`.
+priv fn has_origin_after(req: http.Request, first: std.bytes.Span) -> bool {
+    let start = first.off + first.len
+    let rest = std.bytes.Span { off: start, len: req.head.headers.off + req.head.headers.len - start }
+    (try http.header_in(req.rx.view_of(), rest, "Origin")) is .Ok(_)
 }
 
 priv fn span_bytes(rx: [u8], span: std.bytes.Span) -> [u8] from { rx } {

@@ -70,6 +70,25 @@ test "an Origin that isn't text is refused" {
     }
 }
 
+test "without an Origin, a request a browser marks as cross-site is refused" {
+    for (site, status) in [("cross-site", 403u16), ("Cross-Site", 403), ("same-site", 200), ("same-origin", 200), ("none", 200)] {
+        let head = "GET /board HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: $site\r\n\r\n"
+        std.test.assert_eq(site, raw_status(head), status)
+    }
+}
+
+test "a local Origin passes even when the browser calls it cross-site" {
+    let head = "GET /board HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:3000\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    assert raw_status(head) == 200
+}
+
+test "more than one Origin header is refused" {
+    for second in ["http://localhost", "https://evil.com", ""] {
+        let head = "GET /board HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost \r\nAccept: */*\r\norigin: $second\r\n\r\n"
+        std.test.assert_eq(second, raw_status(head), 403)
+    }
+}
+
 test "unknown routes and wrong methods are guarded too" {
     provide { FakeTracker, JsonErrors, LocalOnly } {
         assert http.call_req(http.TestReq.get("/nope").header("Host", "evil.com")).status == 403
