@@ -1,0 +1,226 @@
+namespace board
+
+fn md_drawn(source: str, width: u16) -> tui.TestApp<u8> {
+    let app = tui.TestApp.new<u8>(60, 40)
+    app.draw { mut v => draw_markdown(source, width, mut v) }
+    app
+}
+
+/// The drawn screen without the empty rows below the text.
+fn md_text(source: str, width: u16) -> str {
+    md_drawn(source, width).text().trim_end()
+}
+
+fn md_style_of(app: tui.TestApp<u8>, needle: str) -> terminal.Style needs { std.test.Asserts } {
+    for row in 0..40u64 {
+        let line = app.row(row)
+        if line.contains(needle) {
+            let at = line.find(needle) ?? 0
+            let col = ui.tokens.str_width_with(line[0..at].clone(), .Unicode)
+            return terminal.cell_style(app.rt.grid, col, row)
+        }
+    }
+    std.r#test.fail_msg("not on the screen: $needle")
+    terminal.cell_style(app.rt.grid, 0, 0)
+}
+
+fn md_attributes_of(app: tui.TestApp<u8>, needle: str) -> u16 needs { std.test.Asserts } {
+    md_style_of(app, needle).attr.bits
+}
+
+test "a heading is bold and loses its marks" {
+    let app = md_drawn("# Release *plan*\n\nbody", 40)
+    assert app.row(0) == "Release plan"
+    assert app.row(1) == ""
+    assert app.row(2) == "body"
+    assert md_attributes_of(app, "Release") == ui.tokens.ATTR_BOLD
+    assert md_attributes_of(app, "plan") == ui.tokens.ATTR_BOLD | ui.tokens.ATTR_ITALIC
+    assert md_attributes_of(app, "body") == 0
+}
+
+test "bold, italic and strike become attributes" {
+    let app = md_drawn("plain **bold** *italic* ~~gone~~ **a *both* b** end", 60)
+    assert app.row(0) == "plain bold italic gone a both b end"
+    assert md_attributes_of(app, "plain") == 0
+    assert md_attributes_of(app, "bold") == ui.tokens.ATTR_BOLD
+    assert md_attributes_of(app, "italic") == ui.tokens.ATTR_ITALIC
+    assert md_attributes_of(app, "gone") == ui.tokens.ATTR_STRIKE
+    assert md_attributes_of(app, "both") == ui.tokens.ATTR_BOLD | ui.tokens.ATTR_ITALIC
+    assert md_attributes_of(app, "end") == 0
+}
+
+test "emphasis inside the same emphasis ends with the outer one" {
+    let app = md_drawn("**a **inner** tail** after", 60)
+    assert app.row(0) == "a inner tail after"
+    assert md_attributes_of(app, "tail") == ui.tokens.ATTR_BOLD
+    assert md_attributes_of(app, "after") == 0
+}
+
+test "inline code has its own colour and keeps its marks literal" {
+    let app = md_drawn("run `a *b* c` now", 60)
+    assert app.row(0) == "run a *b* c now"
+    assert md_style_of(app, "*b*").fg != md_style_of(app, "run").fg
+    assert md_style_of(app, "now").fg == md_style_of(app, "run").fg
+}
+
+test "nested bullets are indented under their item" {
+    assert md_text("- one\n  - two\n    - three\n- four", 40) == "• one\n  • two\n    • three\n• four"
+}
+
+test "numbered lists count from their first number and line up" {
+    assert md_text("9. nine\n10. ten\n    - sub", 40) == "9. nine\n10. ten\n    • sub"
+}
+
+test "task lists show their boxes" {
+    assert md_text("- [x] done\n- [ ] open\n  1. [x] deep", 40) == "[x] done\n[ ] open\n    1. [x] deep"
+}
+
+test "items of a loose list and their paragraphs are apart" {
+    assert md_text("- one\n\n  more\n\n- two", 40) == "• one\n\n  more\n\n• two"
+}
+
+test "items without text keep their marker" {
+    assert md_text("- \n- b\n-", 40) == "•\n• b\n•"
+}
+
+test "a list item can start with another list" {
+    assert md_text("- - a\n  - b", 40) == "• • a\n  • b"
+}
+
+test "quotes have a bar on every line, also when nested" {
+    assert md_text("> one two three\n>\n> > deep\n\nafter", 11) == "│ one two\n│ three\n│\n│ │ deep\n\nafter"
+}
+
+test "fenced code keeps its spaces, blank lines and marks" {
+    assert md_text("```sh\nif x\n    **y**  z\n\n\tend\n```\nafter", 40)
+        == "  if x\n      **y**  z\n\n      end\n\nafter"
+}
+
+test "code wider than the view continues on the next line" {
+    assert md_text("```\nab cd  efgh\n```", 8) == "  ab cd\n   efgh"
+    assert md_text("```\nabcdefghij\n```", 8) == "  abcdef\n  ghij"
+}
+
+test "a link shows its text and its address" {
+    let app = md_drawn("see [the *docs*](https://a.example/x) or <https://b.example>", 60)
+    assert app.row(0) == "see the docs (https://a.example/x) or https://b.example"
+    assert md_attributes_of(app, "the") == ui.tokens.ATTR_UNDERLINE
+    assert md_attributes_of(app, "docs") == ui.tokens.ATTR_UNDERLINE | ui.tokens.ATTR_ITALIC
+    assert (md_attributes_of(app, "(https") & ui.tokens.ATTR_UNDERLINE) == 0
+    assert md_attributes_of(app, "https://b") == ui.tokens.ATTR_UNDERLINE
+}
+
+test "reference links, images and linked images show their addresses" {
+    assert md_text("[a][r] ![pic](p.png) [![in](i.png)](o)\n\n[r]: /later", 60) == "a (/later) pic (p.png) in (i.png) (o)"
+}
+
+test "a table that fits has lined-up columns" {
+    let app = md_drawn("| Name | Qty |\n|:--|--:|\n| **tea** | 5 |\n| 日本 | 120 |\n| x \\| y |", 40)
+    assert app.text().trim_end() == "Name  │ Qty\n──────┼────\ntea   │   5\n日本  │ 120\nx | y │"
+    assert md_attributes_of(app, "Name") == ui.tokens.ATTR_BOLD
+    assert md_attributes_of(app, "tea") == ui.tokens.ATTR_BOLD
+}
+
+test "a table that is too wide lists its cells by column name" {
+    let source = "| Name | Note |\n|--|--|\n| tea | green and hot |\n| milk | |"
+    assert md_text(source, 14) == "Name: tea\nNote: green\nand hot\n\nName: milk"
+}
+
+test "a rule fills the width" {
+    assert md_text("a\n\n---\n\nb", 6) == "a\n\n──────\n\nb"
+}
+
+test "text wraps at words and never splits a wide character" {
+    assert md_text("one two three", 8) == "one two\nthree"
+    assert md_text("日本語テスト", 5) == "日本\n語テ\nスト"
+    assert md_text("ab **日本** cd", 7) == "ab 日本\ncd"
+    assert md_text("- 日本語", 6) == "• 日本\n  語"
+}
+
+test "a soft line break is a space and a hard one starts a line" {
+    assert md_text("a\nb  \nc", 40) == "a b\nc"
+}
+
+test "CRLF line endings read like LF" {
+    assert md_text("# T\r\n\r\n- a\r\n- b\r\n\r\n```\r\nx\r\n```\r\n", 40) == "T\n\n• a\n• b\n\n  x"
+}
+
+test "empty input draws nothing" {
+    assert md_text("", 40) == ""
+    assert md_text(" \n\n", 40) == ""
+}
+
+test "unfinished markup is drawn as text" {
+    assert md_text("**bold and [link](http", 40) == "**bold and [link](http"
+    assert md_text("```\nopen *fence*", 40) == "  open *fence*"
+}
+
+test "raw HTML is drawn as text" {
+    assert md_text("a <b>c</b>\n\n<div>\nx\n</div>", 40) == "a <b>c</b>\n\n<div>\nx\n</div>"
+}
+
+test "control sequences never reach the terminal" {
+    let sequence = "\x1b]0;owned\x07\x1b[31m\u{9b}31m\u{202e}\x07"
+    let entity = "&#27;[31m&#x9b;31m&#x202e;&#10;"
+    let places: Vec<str> = [
+        "a${sequence}b $entity",
+        "# a${sequence}b $entity",
+        "`a${sequence}b`",
+        "```\na${sequence}b\n```",
+        "    a${sequence}b",
+        "[a](<http://x/${sequence}b$entity>)",
+        "<http://x/$entity>",
+        "![a${sequence}b](<y$entity>)",
+        "<b title=\"${sequence}b\">",
+        "<div>\na${sequence}b\n</div>",
+        "| a${sequence}b |\n|--|\n| `${sequence}b` $entity |",
+        "- a${sequence}b",
+        "> a${sequence}b",
+    ]
+    for source in places {
+        for width: u16 in [60u16, 5] {
+            let app = md_drawn(source, width)
+            assert app.text().trim_end() != ""
+            assert !terminal.has_term_hazard(app.text().replace("\n", ""))
+            let sent = app.ansi_str()
+            assert !sent.contains("owned")
+            assert !sent.contains("\x07")
+            assert !sent.contains("\x1b[31m")
+            assert !sent.contains("\u{9b}")
+            assert !sent.contains("\u{202e}")
+        }
+    }
+}
+
+test "tiny widths and deep nesting don't trap or lose the text" {
+    let source = "# 日本\n\n> - 1. **a** `b`\n>   - [ ] c\n\n```\n日 x\n```\n\n| h |\n|--|\n| 日 |\n\n---\n[l](u)"
+    for width: u16 in 0..12 {
+        let _ = md_drawn(source, width)
+    }
+    assert md_text(source, 0) == ""
+    assert md_text("abc", 1) == "a\nb\nc"
+
+    let deep = ""
+    for _ in 0..300u64 { deep.push("> - ") }
+    deep.push("end")
+    assert md_text(deep, 20).contains("end")
+}
+
+test "drawing again gives the same screen" {
+    let source = "# T\n\n- a\n  > b\n\n[l](u)"
+    let app = md_drawn(source, 30)
+    let first = app.text()
+    app.draw { mut v => draw_markdown(source, 30, mut v) }
+    assert app.text() == first
+}
+
+test "text drawn after the markdown is below it" {
+    let app = tui.TestApp.new<u8>(20, 6)
+    app.draw { mut v =>
+        v.col { mut v =>
+            draw_markdown("a\n\nb", 20, mut v)
+            v.text("next")
+        }
+    }
+    assert app.text().trim_end() == "a\n\nb\nnext"
+}
