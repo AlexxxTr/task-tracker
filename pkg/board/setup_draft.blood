@@ -1,0 +1,111 @@
+namespace board
+
+/// The columns being edited on the setup screen. Edits keep them valid for `core.validate_columns`;
+/// positions outside the list are ignored.
+struct SetupDraft {
+    columns: Vec<core.Column>,
+}
+
+fn SetupDraft.new(columns: Vec<core.Column>) -> SetupDraft {
+    SetupDraft { columns: columns.clone() }
+}
+
+fn SetupDraft.add(mut d: SetupDraft, at: u64, name: str) fails { core.Invalid } {
+    let clean = setup_checked_name(name)?
+    let id = setup_free_id(d.columns, clean)
+    let column = core.Column { id, name: clean, next: [] }
+    d.columns.insert(std.num.min(at, d.columns.len()), move column) ?? ()
+}
+
+fn SetupDraft.rename(mut d: SetupDraft, at: u64, name: str) fails { core.Invalid } {
+    let clean = setup_checked_name(name)?
+    if at < d.columns.len() { d.columns[at].name = clean }
+}
+
+fn SetupDraft.swap(mut d: SetupDraft, a: u64, b: u64) {
+    if a < d.columns.len() && b < d.columns.len() { d.columns.swap(a, b) }
+}
+
+/// Allows the move between two columns, or forbids it when it was allowed.
+fn SetupDraft.toggle(mut d: SetupDraft, from: u64, to: u64) {
+    if from == to || from >= d.columns.len() || to >= d.columns.len() { return }
+    let id = d.columns[to].id.clone()
+    if d.columns[from].next.contains(id) {
+        d.columns[from].next.retain { next => next != id }
+    } else {
+        d.columns[from].next.push(move id)
+    }
+}
+
+/// Removes a column holding `tasks` tasks, and every move to it.
+fn SetupDraft.remove(mut d: SetupDraft, at: u64, tasks: u64) fails { core.Invalid } {
+    if at >= d.columns.len() { return }
+    if d.columns.len() == 1 { fail core.Invalid { reason: "A board needs at least one column." } }
+    if tasks > 0 {
+        let name = ui.tokens.fit(setup_clean(d.columns[at].name), 30, .Right)
+        let advice = if tasks == 1 { "1 task. Move or delete it first." } else { "$tasks tasks. Move or delete them first." }
+        fail core.Invalid { reason: "\"$name\" has $advice" }
+    }
+    let id = d.columns[at].id.clone()
+    let _ = d.columns.try_remove(at)
+    for column in mut d.columns { column.next.retain { next => next != id } }
+}
+
+/// Whether saving would change anything. The order of a column's moves has no meaning.
+fn SetupDraft.differs_from(d: SetupDraft, columns: Vec<core.Column>) -> bool {
+    if d.columns.len() != columns.len() { return true }
+    for i in 0..columns.len() {
+        let ours = d.columns[i]
+        let theirs = columns[i]
+        if ours.id != theirs.id || ours.name != theirs.name { return true }
+        if ours.next.len() != theirs.next.len() { return true }
+        if (ours.next.any { id => !theirs.next.contains(id) }) { return true }
+    }
+    false
+}
+
+fn SetupDraft.can_enter(d: SetupDraft, at: u64) -> bool {
+    if at >= d.columns.len() { return false }
+    d.columns.any { column => column.next.contains(d.columns[at].id) }
+}
+
+/// Untrusted text on one line, without anything a terminal could act on.
+priv fn setup_clean(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut out, text, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn setup_checked_name(name: str) -> str fails { core.Invalid } {
+    let clean = setup_clean(name).trim()
+    for c: u32 in clean.chars() {
+        if ui.tokens.scalar_width(c) > 0 && !std.text.is_whitespace(std.text.Char(c)) { return clean }
+    }
+    fail core.Invalid { reason: "A column name can't be empty." }
+}
+
+priv fn setup_free_id(columns: Vec<core.Column>, name: str) -> str {
+    let base = setup_slug(name)
+    let id = base.clone()
+    let number = 2u64
+    while (columns.any { column => column.id == id }) {
+        id = "$base-$number"
+        number += 1
+    }
+    id
+}
+
+priv fn setup_slug(name: str) -> str {
+    let slug = ""
+    let gap = false
+    for c: u32 in std.text.lower(name).chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            if gap && !slug.is_empty() { slug.push("-") }
+            gap = false
+            slug.push(std.text.from_scalar(c))
+        } else {
+            gap = true
+        }
+    }
+    if slug.is_empty() { "column" } else { slug }
+}

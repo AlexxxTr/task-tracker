@@ -1,0 +1,185 @@
+namespace board
+
+fn setup_default_draft() -> SetupDraft { SetupDraft.new(core.default_board().columns) }
+
+fn setup_ids(d: SetupDraft) -> str { std.text.join(d.columns.map { c => c.id.clone() }, " ") }
+
+fn setup_names(d: SetupDraft) -> str { std.text.join(d.columns.map { c => c.name.clone() }, "|") }
+
+fn setup_moves(d: SetupDraft, at: u64) -> str { std.text.join(d.columns[at].next, " ") }
+
+fn setup_add_refusal(mut d: SetupDraft, name: str) -> str {
+    try { d.add(0, name)?; "" } catch { core.Invalid { reason } => reason }
+}
+
+fn setup_rename_refusal(mut d: SetupDraft, at: u64, name: str) -> str {
+    try { d.rename(at, name)?; "" } catch { core.Invalid { reason } => reason }
+}
+
+fn setup_remove_refusal(mut d: SetupDraft, at: u64, tasks: u64) -> str {
+    try { d.remove(at, tasks)?; "" } catch { core.Invalid { reason } => reason }
+}
+
+test "a new column goes where asked, with no moves" {
+    let d = setup_default_draft()
+    d.add(2, "Review")?
+    assert setup_names(d) == "Todo|Doing|Review|Done"
+    assert setup_ids(d) == "todo doing review done"
+    assert setup_moves(d, 2) == ""
+    core.validate_columns(d.columns)?
+}
+
+test "a new id is the name's lowercase words joined by dashes" {
+    let d = SetupDraft.new([])
+    d.add(0, "  Waiting for  QA / Ops! ")?
+    d.add(1, "Prêt À Tester 2")?
+    d.add(2, "日本")?
+    assert setup_ids(d) == "waiting-for-qa-ops prêt-à-tester-2 日本"
+    assert setup_names(d) == "Waiting for  QA / Ops!|Prêt À Tester 2|日本"
+}
+
+test "a taken id gets the next free number" {
+    let d = SetupDraft.new([])
+    d.add(0, "Doing")?
+    d.add(1, "doing")?
+    d.add(2, "Doing!")?
+    d.add(3, "Doing 2")?
+    assert setup_ids(d) == "doing doing-2 doing-3 doing-2-2"
+    core.validate_columns(d.columns)?
+}
+
+test "a name without letters or digits gets the id column" {
+    let d = SetupDraft.new([])
+    d.add(0, "🚀")?
+    d.add(1, "---")?
+    assert setup_ids(d) == "column column-2"
+}
+
+test "a blank or invisible name is refused and changes nothing" {
+    let d = setup_default_draft()
+    for name in ["", "   ", "\u{3000}", "\u{200b}", "\u{1b}[2J"] {
+        assert setup_add_refusal(mut d, name) == "A column name can't be empty."
+        assert setup_rename_refusal(mut d, 0, name) == "A column name can't be empty."
+    }
+    assert !d.differs_from(core.default_board().columns)
+}
+
+test "renaming keeps the id and the moves" {
+    let d = setup_default_draft()
+    d.rename(1, " In progress ")?
+    assert setup_names(d) == "Todo|In progress|Done"
+    assert setup_ids(d) == "todo doing done"
+    assert setup_moves(d, 0) == "doing"
+    assert setup_moves(d, 1) == "done todo"
+}
+
+test "a stored name never holds control characters or line breaks" {
+    let d = setup_default_draft()
+    d.rename(0, "To\u{1b}[31mdo\nnow")?
+    assert setup_names(d) == "Todo now|Doing|Done"
+}
+
+test "reordering keeps the flow" {
+    let d = setup_default_draft()
+    d.swap(0, 1)
+    assert setup_ids(d) == "doing todo done"
+    assert setup_moves(d, 0) == "done todo"
+    d.swap(2, 3)
+    assert setup_ids(d) == "doing todo done"
+}
+
+test "toggling adds and removes a move" {
+    let d = setup_default_draft()
+    d.toggle(0, 2)
+    assert setup_moves(d, 0) == "doing done"
+    d.toggle(0, 1)
+    assert setup_moves(d, 0) == "done"
+}
+
+test "a column can't be made to move to itself" {
+    let d = setup_default_draft()
+    d.toggle(1, 1)
+    assert setup_moves(d, 1) == "done todo"
+}
+
+test "removing a column removes the moves to it" {
+    let d = setup_default_draft()
+    d.remove(1, 0)?
+    assert setup_ids(d) == "todo done"
+    assert setup_moves(d, 0) == ""
+    assert setup_moves(d, 1) == ""
+    core.validate_columns(d.columns)?
+}
+
+test "a column with tasks can't be removed" {
+    let d = setup_default_draft()
+    assert setup_remove_refusal(mut d, 1, 2) == "\"Doing\" has 2 tasks. Move or delete them first."
+    assert setup_remove_refusal(mut d, 1, 1) == "\"Doing\" has 1 task. Move or delete it first."
+    assert setup_ids(d) == "todo doing done"
+}
+
+test "the last column can't be removed" {
+    let d = SetupDraft.new([core.Column { id: "todo", name: "Todo", next: [] }])
+    assert setup_remove_refusal(mut d, 0, 0) == "A board needs at least one column."
+    assert setup_ids(d) == "todo"
+}
+
+test "a draft differs only when something really changed" {
+    let original = core.default_board().columns
+    let d = setup_default_draft()
+    assert !d.differs_from(original)
+    d.toggle(1, 2)
+    assert d.differs_from(original)
+    d.toggle(1, 2)
+    assert setup_moves(d, 1) == "todo done"
+    assert !d.differs_from(original)
+    d.swap(0, 1)
+    assert d.differs_from(original)
+    d.swap(0, 1)
+    d.rename(0, "Later")?
+    assert d.differs_from(original)
+    d.rename(0, "Todo")?
+    assert !d.differs_from(original)
+    d.add(3, "Extra")?
+    assert d.differs_from(original)
+}
+
+test "a column can be entered when another column moves to it" {
+    let d = setup_default_draft()
+    assert d.can_enter(2)
+    d.toggle(1, 2)
+    assert !d.can_enter(2)
+    assert !d.can_enter(9)
+}
+
+test "edits outside the list change nothing" {
+    let d = setup_default_draft()
+    d.toggle(0, 9)
+    d.toggle(9, 0)
+    d.rename(9, "Nowhere")?
+    d.remove(9, 0)?
+    d.swap(9, 0)
+    assert !d.differs_from(core.default_board().columns)
+    d.add(9, "End")?
+    assert setup_ids(d) == "todo doing done end"
+}
+
+test "any sequence of edits gives valid columns" (seed: u64) {
+    let d = setup_default_draft()
+    let names: Vec<str> = ["Doing", "Doing 2", "🚀", " Q A ", "日本", ""]
+    let n = seed + 1
+    for _step in 0u64..300 {
+        n = (n * 1103515245 + 12345) % 2147483648
+        let pick = n / 65536
+        let at = pick / 8 % 12
+        let other = pick / 97 % 12
+        match pick % 6 {
+            0 | 1 => { let _ = setup_add_refusal(mut d, names[pick / 7 % 6]) },
+            2 => { let _ = setup_rename_refusal(mut d, at, names[pick / 7 % 6]) },
+            3 => d.swap(at, other),
+            4 => d.toggle(at, other),
+            _ => { let _ = setup_remove_refusal(mut d, at, 0) },
+        }
+        core.validate_columns(d.columns)?
+    }
+}
