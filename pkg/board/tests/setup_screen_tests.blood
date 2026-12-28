@@ -1,0 +1,430 @@
+namespace board
+
+fn setup_column(id: str, name: str, next: Vec<str>) -> core.Column {
+    core.Column { id: id.clone(), name: name.clone(), next: next.clone() }
+}
+
+/// The board in the spec's sketch.
+fn setup_sketch_board() -> core.Board {
+    core.Board {
+        version: 7,
+        columns: [
+            setup_column("todo", "Todo", ["doing"]),
+            setup_column("doing", "Doing", ["done", "todo"]),
+            setup_column("review", "Review", ["done"]),
+            setup_column("done", "Done", ["doing"]),
+        ],
+    }
+}
+
+fn setup_task(id: u64, column: str) -> core.Task {
+    core.Task { id, summary: "Task", description: "", column: column.clone(), version: 1, created_at: "", updated_at: "" }
+}
+
+fn setup_screen() -> SetupScreen { SetupScreen.new(setup_sketch_board(), []) }
+
+fn setup_numbered_screen(count: u64) -> SetupScreen {
+    let columns: Vec<core.Column> = []
+    for i in 0..count { columns.push(setup_column("c$i", "Column $i", ["c${(i + 1) % count}"])) }
+    SetupScreen.new(core.Board { version: 1, columns }, [])
+}
+
+fn setup_key(mut s: SetupScreen, code: u32, mods: u8 = 0, kind: u8 = terminal.KEY_PRESS) -> SetupAction {
+    s.on_key(terminal.Event.Key { code, mods, kind })
+}
+
+/// Types `keys` one by one and gives the last action.
+fn setup_type(mut s: SetupScreen, keys: str) -> SetupAction {
+    let last = SetupAction.None
+    for c: u32 in keys.chars() { last = setup_key(mut s, if c == '\t' { terminal.KEY_TAB } else { c }) }
+    last
+}
+
+fn setup_drawn(s: SetupScreen, width: u16, height: u16) -> tui.TestApp<u8> {
+    let app = tui.TestApp.new<u8>(width, height)
+    let _ = app.draw { mut v => draw_setup(s, width, height, mut v) }
+    app
+}
+
+fn setup_shows(s: SetupScreen, text: str) -> bool { setup_drawn(s, 80, 24).contains(text) }
+
+fn setup_column_names(s: SetupScreen) -> str { setup_names(s.draft) }
+
+test "the screen looks like the sketch" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "j")
+    let app = setup_drawn(s, 80, 24)
+    assert app.row(0) == " Board setup"
+    assert app.row(1) == " Columns              From \"Doing\", tasks can move to"
+    assert app.row(2) == "   1 Todo             [x] Todo"
+    assert app.row(3) == " > 2 Doing            [ ] Review"
+    assert app.row(4) == "   3 Review           [x] Done"
+    assert app.row(5) == "   4 Done"
+    assert app.row(19) == " Todo → Doing    Doing → Todo, Done    Review → Done    Done → Doing"
+    assert app.row(20) == " Review: tasks can't enter"
+    assert app.row(21) == ""
+    assert app.row(22) == " j/k select  Tab switch side  Space toggle  o add  r rename"
+    assert app.row(23) == " J/K reorder  dd remove  s save  q back"
+}
+
+test "unsaved shows only while the draft differs" {
+    let s = setup_screen()
+    assert !setup_shows(s, "* unsaved")
+    let _ = setup_key(mut s, terminal.KEY_TAB)
+    let _ = setup_type(mut s, " ")
+    assert setup_drawn(s, 80, 24).row(0).ends_with("* unsaved")
+    let _ = setup_type(mut s, " ")
+    assert !setup_shows(s, "* unsaved")
+}
+
+test "j and k choose a column and stop at the ends" {
+    let s = setup_screen()
+    assert setup_type(mut s, "k") == .None
+    assert setup_shows(s, " > 1 Todo")
+    assert setup_type(mut s, "j") == .Redraw
+    assert setup_shows(s, "From \"Doing\"")
+    let _ = setup_type(mut s, "jjjjj")
+    assert setup_shows(s, " > 4 Done")
+    let _ = setup_type(mut s, "k")
+    assert setup_shows(s, " > 3 Review")
+}
+
+test "Tab moves to the checkboxes, where j, k and Space work" {
+    let s = setup_screen()
+    assert setup_key(mut s, terminal.KEY_TAB) == .Redraw
+    assert setup_drawn(s, 80, 24).row(2) == " > 1 Todo           > [x] Doing"
+    let _ = setup_type(mut s, "jj")
+    assert setup_drawn(s, 80, 24).row(4) == "   3 Review         > [ ] Done"
+    assert setup_type(mut s, " ") == .Redraw
+    assert setup_drawn(s, 80, 24).row(4) == "   3 Review         > [x] Done"
+    assert setup_shows(s, "Todo → Doing, Done")
+    let _ = setup_type(mut s, "jjk")
+    assert setup_drawn(s, 80, 24).row(3) == "   2 Doing          > [ ] Review"
+    let _ = setup_key(mut s, terminal.KEY_TAB)
+    let _ = setup_type(mut s, "j")
+    assert setup_shows(s, "From \"Doing\"")
+}
+
+test "Space on the column side explains where to go and changes nothing" {
+    let s = setup_screen()
+    assert setup_type(mut s, " ") == .Redraw
+    assert setup_shows(s, "Press Tab first to choose where tasks can move.")
+    assert !setup_shows(s, "* unsaved")
+}
+
+test "column keys do nothing while the checkboxes are active" {
+    for keys in ["o", "r", "J", "K", "dd"] {
+        let s = setup_screen()
+        let _ = setup_type(mut s, "j")
+        let _ = setup_key(mut s, terminal.KEY_TAB)
+        let _ = setup_type(mut s, keys)
+        assert setup_shows(s, "Press Tab first to change the columns.")
+        assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    }
+}
+
+test "o adds a column below the selected one" {
+    let s = setup_screen()
+    assert setup_type(mut s, "o") == .Redraw
+    assert setup_shows(s, "New column:")
+    assert setup_shows(s, "Enter accept  Esc cancel")
+    let _ = setup_type(mut s, "Übung 日本")
+    let app = setup_drawn(s, 80, 24)
+    assert app.contains("New column: Übung 日本")
+    assert !app.rt.focus.current.is_none()
+    assert setup_key(mut s, terminal.KEY_ENTER) == .Redraw
+    assert setup_column_names(s) == "Todo|Übung 日本|Doing|Review|Done"
+    assert setup_shows(s, " > 2 Übung 日本")
+    assert setup_shows(s, "Übung 日本: tasks can't enter, tasks can't leave")
+}
+
+test "r renames the selected column" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "jr")
+    assert setup_shows(s, "Rename to: Doing")
+    for _ in 0u64..5 { let _ = setup_key(mut s, terminal.KEY_BACKSPACE) }
+    let _ = setup_type(mut s, "Now")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "Todo|Now|Review|Done"
+    assert setup_shows(s, "Todo → Now")
+}
+
+test "letters typed in the name field are not commands" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "o")
+    assert setup_type(mut s, "qsddjkJK o") == .Redraw
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "Todo|qsddjkJK o|Doing|Review|Done"
+}
+
+test "Esc leaves the name field without a change" {
+    for key in ["o", "r"] {
+        let s = setup_screen()
+        let _ = setup_type(mut s, key)
+        let _ = setup_type(mut s, "abc")
+        assert setup_key(mut s, terminal.KEY_ESCAPE) == .Redraw
+        assert !setup_shows(s, "abc")
+        assert setup_column_names(s) == "Todo|Doing|Review|Done"
+        assert setup_type(mut s, "q") == .Leave
+    }
+}
+
+test "a blank name is refused and the field stays open" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "o  ")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_shows(s, "A column name can't be empty.")
+    assert setup_shows(s, "New column:")
+    let _ = setup_type(mut s, "QA")
+    assert !setup_shows(s, "can't be empty")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "Todo|QA|Doing|Review|Done"
+}
+
+test "J and K reorder and the selection follows" {
+    let s = setup_screen()
+    assert setup_type(mut s, "J") == .Redraw
+    assert setup_column_names(s) == "Doing|Todo|Review|Done"
+    assert setup_shows(s, " > 2 Todo")
+    assert setup_key(mut s, 'j', terminal.MOD_SHIFT) == .Redraw
+    assert setup_column_names(s) == "Doing|Review|Todo|Done"
+    let _ = setup_key(mut s, 'K', terminal.MOD_SHIFT)
+    let _ = setup_type(mut s, "K")
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    assert setup_type(mut s, "K") == .None
+    assert setup_shows(s, " > 1 Todo")
+}
+
+test "dd removes the selected column" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "jjjd")
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    let _ = setup_type(mut s, "d")
+    assert setup_column_names(s) == "Todo|Doing|Review"
+    assert setup_shows(s, " > 3 Review")
+}
+
+test "d followed by another key does nothing" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "djd")
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    assert setup_shows(s, " > 1 Todo")
+}
+
+test "releasing a key does nothing, also between two d presses" {
+    let s = setup_screen()
+    assert setup_key(mut s, 'j', 0, terminal.KEY_RELEASE) == .None
+    assert setup_shows(s, " > 1 Todo")
+    let _ = setup_key(mut s, 'd')
+    let _ = setup_key(mut s, 'd', 0, terminal.KEY_RELEASE)
+    let _ = setup_key(mut s, 'd')
+    assert setup_column_names(s) == "Doing|Review|Done"
+}
+
+test "holding a key repeats movement but not changes" {
+    let s = setup_screen()
+    let _ = setup_key(mut s, 'j', 0, terminal.KEY_REPEAT)
+    assert setup_shows(s, " > 2 Doing")
+    let _ = setup_key(mut s, 'd')
+    let _ = setup_key(mut s, 'd', 0, terminal.KEY_REPEAT)
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+}
+
+test "a column with tasks stays, and the screen says why" {
+    let s = SetupScreen.new(setup_sketch_board(), [setup_task(1, "doing"), setup_task(2, "doing"), setup_task(3, "todo")])
+    let _ = setup_type(mut s, "jdd")
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    assert setup_shows(s, "\"Doing\" has 2 tasks. Move or delete them first.")
+    let _ = setup_type(mut s, "j")
+    assert !setup_shows(s, "Move or delete")
+}
+
+test "the last column stays, and the screen says why" {
+    let s = setup_numbered_screen(1)
+    let _ = setup_type(mut s, "dd")
+    assert setup_column_names(s) == "Column 0"
+    assert setup_shows(s, "A board needs at least one column.")
+}
+
+test "a single column has no checkboxes to switch to" {
+    let s = setup_numbered_screen(1)
+    assert setup_shows(s, "Press o to add another column.")
+    let _ = setup_key(mut s, terminal.KEY_TAB)
+    let _ = setup_type(mut s, " ")
+    let _ = setup_type(mut s, "o")
+    assert setup_shows(s, "New column:")
+}
+
+test "q leaves at once when nothing changed" {
+    let s = setup_screen()
+    assert setup_type(mut s, "q") == .Leave
+}
+
+test "q with changes asks first" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "J")
+    assert setup_type(mut s, "q") == .Redraw
+    assert setup_shows(s, "Discard changes? y/n")
+    assert setup_type(mut s, "s") == .None
+    assert setup_shows(s, "Discard changes? y/n")
+    assert setup_type(mut s, "n") == .Redraw
+    assert !setup_shows(s, "Discard changes?")
+    assert setup_column_names(s) == "Doing|Todo|Review|Done"
+    let _ = setup_type(mut s, "q")
+    assert setup_key(mut s, terminal.KEY_ESCAPE) == .Redraw
+    let _ = setup_type(mut s, "q")
+    assert setup_type(mut s, "y") == .Leave
+}
+
+test "s without changes does nothing" {
+    let s = setup_screen()
+    assert setup_type(mut s, "s") == .None
+}
+
+test "s gives the edit and keeps the draft when saving is refused" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "J")
+    let want = SetupAction.Save(core.BoardEdit { version: 7, columns: s.draft.columns.clone() })
+    assert setup_type(mut s, "s") == want
+    s.set_message("The board changed elsewhere.")
+    assert setup_shows(s, "The board changed elsewhere.")
+    assert setup_shows(s, "* unsaved")
+    assert setup_type(mut s, "s") == want
+    assert !setup_shows(s, "The board changed elsewhere.")
+}
+
+test "a message doesn't close the name field" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "oQA")
+    s.set_message("Storage is busy")
+    assert setup_shows(s, "Storage is busy")
+    assert setup_shows(s, "New column: QA")
+}
+
+test "Ctrl-C is left to the program" {
+    let s = setup_screen()
+    s.set_message("Hello")
+    assert setup_key(mut s, 'c', terminal.MOD_CTRL) == .None
+    let _ = setup_type(mut s, "o")
+    assert setup_key(mut s, 'c', terminal.MOD_CTRL) == .None
+}
+
+test "tasks can always enter the first column, where new tasks start" {
+    let s = SetupScreen.new(core.Board { version: 1, columns: [
+        setup_column("a", "In", ["b"]),
+        setup_column("b", "Out", []),
+    ] }, [])
+    let app = setup_drawn(s, 80, 24)
+    assert app.contains("Out: tasks can't leave")
+    assert !app.contains("tasks can't enter")
+}
+
+test "a long flow line is shortened and leaves the keys alone" {
+    let s = setup_numbered_screen(12)
+    let app = setup_drawn(s, 80, 24)
+    assert app.row(19) == " Column 0 → Column 1    Column 1 → Column 2    Column 2 → Column 3    +9 more"
+    assert app.row(22).contains("j/k select")
+    assert app.row(23).contains("q back")
+}
+
+test "one flow entry wider than the screen is cut" {
+    let columns: Vec<core.Column> = [setup_column("a", "A", ["b"]), setup_column("b", "B".repeat(200), ["a"])]
+    let app = setup_drawn(SetupScreen.new(core.Board { version: 1, columns }, []), 40, 24)
+    let flow = app.row(18)
+    assert flow.contains("A → BBB")
+    assert flow.contains("…")
+    assert flow.ends_with("+1 more")
+}
+
+test "every key hint shows on a 40 column screen" {
+    let app = setup_drawn(setup_screen(), 40, 24)
+    for hint in ["j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back"] {
+        assert app.contains(hint)
+    }
+}
+
+test "a small screen keeps the selection, save and back" {
+    let s = setup_numbered_screen(12)
+    let _ = setup_type(mut s, "jjjjjjjjj")
+    let app = setup_drawn(s, 20, 6)
+    assert app.contains("> 10 Column 9")
+    assert app.contains("s save  q back")
+    let _ = setup_key(mut s, terminal.KEY_TAB)
+    let _ = setup_type(mut s, "jjjjjjj")
+    assert setup_drawn(s, 20, 6).contains("> [ ] Column 7")
+}
+
+test "a small screen shows the whole discard question" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "Jq")
+    assert setup_drawn(s, 20, 6).contains("Discard changes? y/n")
+}
+
+test "keys work as terminals really send them" {
+    for shift_j in ["J", "\u{1b}[106;2u", "\u{1b}[106:74;2u"] {
+        let s = setup_screen()
+        let app = tui.TestApp.new<u8>(80, 24)
+        for ev in app.feed_bytes("$shift_j\t \t") { let _ = s.on_key(ev) }
+        assert setup_column_names(s) == "Doing|Todo|Review|Done"
+        assert setup_moves(s.draft, 1) == ""
+        assert setup_drawn(s, 80, 24).row(3).starts_with(" > 2 Todo")
+    }
+}
+
+test "the selection stays visible in a long list" {
+    let s = setup_numbered_screen(40)
+    for i in 0u64..40 {
+        assert setup_drawn(s, 80, 24).contains("> ${if i < 9 { " " } else { "" }}${i + 1} Column $i")
+        let _ = setup_type(mut s, "j")
+    }
+}
+
+test "a message wraps instead of losing its advice" {
+    let s = SetupScreen.new(setup_sketch_board(), [setup_task(1, "todo")])
+    let _ = setup_type(mut s, "dd")
+    let app = setup_drawn(s, 30, 24)
+    assert app.contains("\"Todo\" has 1 task.")
+    assert app.contains("delete it first.")
+}
+
+test "no screen size traps in any state" {
+    for keys in ["", "\t", "o", "oabc", "Jq", "dd"] {
+        let s = SetupScreen.new(setup_sketch_board(), [setup_task(1, "todo")])
+        let _ = setup_type(mut s, keys)
+        for width in [1u16, 2, 3, 7, 19, 20, 39, 40, 59, 60, 300] {
+            for height in [1u16, 2, 3, 4, 5, 6, 9, 24] { let _ = setup_drawn(s, width, height) }
+        }
+        draw_setup_at_zero(s)
+    }
+    assert setup_drawn(setup_screen(), 1, 1).row(0) == ">"
+}
+
+fn draw_setup_at_zero(s: SetupScreen) {
+    let app = tui.TestApp.new<u8>(10, 3)
+    let _ = app.draw { mut v => draw_setup(s, 0, 0, mut v) }
+}
+
+test "an empty board doesn't trap and can get a column" {
+    let s = SetupScreen.new(core.Board { version: 1, columns: [] }, [])
+    for key in ["j", "k", "J", "K", "d", "d", "r", " ", "\t"] { let _ = setup_type(mut s, key) }
+    let _ = setup_drawn(s, 80, 24)
+    let _ = setup_type(mut s, "oFirst")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "First"
+}
+
+test "wide and unsafe names stay in their place" {
+    let s = SetupScreen.new(core.Board { version: 1, columns: [
+        setup_column("a", "\u{1b}[2J🚀 看板看板看板看板看板看板看板看板看板看板看板看板看板看板", ["b"]),
+        setup_column("b", "Fine\u{202e}\nline", ["a"]),
+    ] }, [setup_task(1, "a")])
+    let app = setup_drawn(s, 80, 24)
+    assert !app.contains("[2J")
+    assert app.row(2).starts_with(" > 1 🚀 看板")
+    assert app.row(2).ends_with("[x] Fine line")
+    assert app.row(3).starts_with("   2 Fine line")
+    let _ = setup_type(mut s, "dd")
+    assert setup_shows(s, "Move or delete it first.")
+    let _ = setup_type(mut s, "r")
+    assert !setup_shows(s, "[2J")
+}

@@ -1,0 +1,464 @@
+namespace board
+
+@derive(Eq, Show)
+enum SetupAction {
+    None,
+    Redraw,
+    Leave,
+    Save { edit: core.BoardEdit },
+}
+
+@derive(Copy, Eq, Show)
+priv enum SetupSide { Columns, Moves }
+
+@derive(Copy, Eq, Show)
+priv enum SetupMode { Browse, Adding, Renaming, Discarding }
+
+struct SetupScreen {
+    original: core.Board,
+    task_columns: Vec<str>, // the column id of every task
+    draft: SetupDraft,
+    selected: u64,
+    target: u64, // position among the selected column's checkboxes
+    side: SetupSide,
+    mode: SetupMode,
+    name: tui.TextInputState,
+    message: str,
+    d_pressed: bool,
+}
+
+fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
+    SetupScreen {
+        original: board.clone(),
+        task_columns: tasks.map { task => task.column.clone() },
+        draft: SetupDraft.new(board.columns),
+        selected: 0,
+        target: 0,
+        side: .Columns,
+        mode: .Browse,
+        name: tui.TextInputState.single_line(),
+        message: "",
+        d_pressed: false,
+    }
+}
+
+/// Shows `text` until the next key.
+fn SetupScreen.set_message(mut s: SetupScreen, text: str) { s.message = text.clone() }
+
+fn SetupScreen.on_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .None }
+
+    let had_message = !s.message.is_empty()
+    s.message = ""
+    let action = match s.mode {
+        .Browse => setup_browse_key(mut s, ev, kind == terminal.KEY_REPEAT),
+        .Adding | .Renaming => setup_name_key(mut s, tui.KeyEvent { code, mods, kind }),
+        .Discarding => setup_discard_key(mut s, ev),
+    }
+    if had_message && action == .None { .Redraw } else { action }
+}
+
+priv fn setup_pressed(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+priv fn setup_browse_key(mut s: SetupScreen, ev: terminal.Event, repeated: bool) -> SetupAction {
+    // Holding a key may keep moving things, but must not remove, tick or open anything twice.
+    let moving = setup_pressed(ev, 'j') || setup_pressed(ev, 'k') || setup_pressed(ev, 'J') || setup_pressed(ev, 'K')
+    if repeated && !moving { return .None }
+
+    if s.d_pressed {
+        s.d_pressed = false
+        return if setup_pressed(ev, 'd') { setup_remove_selected(mut s) } else { .None }
+    }
+    if setup_pressed(ev, 'j') { return setup_step(mut s, true) }
+    if setup_pressed(ev, 'k') { return setup_step(mut s, false) }
+    if setup_pressed(ev, terminal.KEY_TAB) { return setup_switch_side(mut s) }
+    if setup_pressed(ev, ' ') { return setup_toggle_target(mut s) }
+    if setup_pressed(ev, 's') {
+        if !setup_is_unsaved(s) { return .None }
+        return .Save(core.BoardEdit { version: s.original.version, columns: s.draft.columns.clone() })
+    }
+    if setup_pressed(ev, 'q') {
+        if !setup_is_unsaved(s) { return .Leave }
+        s.mode = .Discarding
+        return .Redraw
+    }
+
+    let changes_columns = setup_pressed(ev, 'o') || setup_pressed(ev, 'r') || setup_pressed(ev, 'd')
+        || setup_pressed(ev, 'J') || setup_pressed(ev, 'K')
+    if !changes_columns { return .None }
+    if s.side == .Moves {
+        s.message = "Press Tab first to change the columns."
+        return .Redraw
+    }
+    if setup_pressed(ev, 'd') { s.d_pressed = true; return .None }
+    if setup_pressed(ev, 'J') { return setup_reorder(mut s, true) }
+    if setup_pressed(ev, 'K') { return setup_reorder(mut s, false) }
+    setup_open_name(mut s, setup_pressed(ev, 'r'))
+}
+
+priv fn setup_is_unsaved(s: SetupScreen) -> bool { s.draft.differs_from(s.original.columns) }
+
+/// The position one step from `at` in a list of `len`, or `.None` at its end.
+priv fn setup_next_position(at: u64, len: u64, down: bool) -> Option<u64> {
+    if down { if at + 1 < len { .Some(at + 1) } else { .None } }
+    else if at > 0 { .Some(at - 1) }
+    else { .None }
+}
+
+priv fn setup_step(mut s: SetupScreen, down: bool) -> SetupAction {
+    let count = s.draft.columns.len()
+    if s.side == .Moves {
+        let .Some(next) = setup_next_position(s.target, count.saturating_sub(1), down) else { return .None }
+        s.target = next
+    } else {
+        let .Some(next) = setup_next_position(s.selected, count, down) else { return .None }
+        s.selected = next
+        s.target = 0
+    }
+    .Redraw
+}
+
+priv fn setup_switch_side(mut s: SetupScreen) -> SetupAction {
+    if s.side == .Columns && s.draft.columns.len() < 2 { return .None }
+    s.side = if s.side == .Columns { .Moves } else { .Columns }
+    .Redraw
+}
+
+/// The column behind checkbox `target`: the checkboxes skip the selected column.
+priv fn setup_target_column(selected: u64, target: u64) -> u64 { if target < selected { target } else { target + 1 } }
+
+priv fn setup_toggle_target(mut s: SetupScreen) -> SetupAction {
+    if s.side == .Moves {
+        s.draft.toggle(s.selected, setup_target_column(s.selected, s.target))
+    } else if s.draft.columns.len() > 1 {
+        s.message = "Press Tab first to choose where tasks can move."
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn setup_reorder(mut s: SetupScreen, down: bool) -> SetupAction {
+    let .Some(next) = setup_next_position(s.selected, s.draft.columns.len(), down) else { return .None }
+    s.draft.swap(s.selected, next)
+    s.selected = next
+    s.target = 0
+    .Redraw
+}
+
+priv fn setup_remove_selected(mut s: SetupScreen) -> SetupAction {
+    let .Some(column) = s.draft.columns.get_cloned(s.selected) else { return .None }
+    let tasks = s.task_columns.filter { id => id == column.id }.len()
+    try { s.draft.remove(s.selected, tasks)? } catch { core.Invalid { reason } => { s.message = reason } }
+    s.selected = std.num.min(s.selected, s.draft.columns.len().saturating_sub(1))
+    s.target = 0
+    .Redraw
+}
+
+priv fn setup_open_name(mut s: SetupScreen, renaming: bool) -> SetupAction {
+    if renaming {
+        let .Some(column) = s.draft.columns.get_cloned(s.selected) else { return .None }
+        s.name.set_text(setup_clean(column.name))
+        s.mode = .Renaming
+    } else {
+        s.name.clear()
+        s.mode = .Adding
+    }
+    .Redraw
+}
+
+priv fn setup_name_key(mut s: SetupScreen, key: tui.KeyEvent) -> SetupAction {
+    match s.name.handle_key(key) {
+        .Cancel => { s.mode = .Browse },
+        .Submit => setup_accept_name(mut s),
+        .None | .Changed => (),
+    }
+    .Redraw
+}
+
+priv fn setup_accept_name(mut s: SetupScreen) {
+    let name = s.name.text()
+    let adding = s.mode == .Adding
+    let at = if adding { std.num.min(s.selected + 1, s.draft.columns.len()) } else { s.selected }
+    try {
+        if adding { s.draft.add(at, name)? } else { s.draft.rename(at, name)? }
+        s.selected = at
+        s.target = 0
+        s.mode = .Browse
+    } catch {
+        core.Invalid { reason } => { s.message = reason }
+    }
+}
+
+priv fn setup_discard_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
+    if setup_pressed(ev, 'y') { return .Leave }
+    if !setup_pressed(ev, 'n') && !setup_pressed(ev, terminal.KEY_ESCAPE) { return .None }
+    s.mode = .Browse
+    .Redraw
+}
+
+/// How many rows each part of the screen gets.
+@derive(Copy)
+priv struct SetupRows {
+    title: u16,
+    header: u16,
+    list: u16,
+    flow: u16,
+    hints: u16,
+    message: u16,
+    prompt: u16,
+    keys: u16,
+}
+
+/// Shares out `height`: what the user is doing first, then the selection and the keys, then the rest.
+priv fn setup_share_rows(height: u16, prompt: u16, message: u16, keys: u16) -> SetupRows {
+    let left = height
+    let prompt_rows = setup_take(mut left, prompt)
+    let list = setup_take(mut left, 1)
+    let first_key = setup_take(mut left, 1)
+    let message_rows = setup_take(mut left, message)
+    let title = setup_take(mut left, 1)
+    let header = setup_take(mut left, 1)
+    let second_key = setup_take(mut left, std.num.min(keys, 2) - 1)
+    let more_list = setup_take(mut left, 2)
+    let flow = setup_take(mut left, 1)
+    let hints = setup_take(mut left, 1)
+    // An empty row kept for messages, so the lines above don't jump when one appears.
+    let spare = setup_take(mut left, if prompt + message == 0 { 1 } else { 0 })
+    let more_keys = setup_take(mut left, keys - std.num.min(keys, 2))
+    SetupRows {
+        title,
+        header,
+        list: list + more_list + left,
+        flow,
+        hints,
+        message: message_rows + spare,
+        prompt: prompt_rows,
+        keys: first_key + second_key + more_keys,
+    }
+}
+
+priv fn setup_take(mut left: u16, want: u16) -> u16 {
+    let got = std.num.min(left, want)
+    left -= got
+    got
+}
+
+/// Draws the whole screen into `width` by `height` cells.
+fn draw_setup<Msg>(s: SetupScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
+    if width == 0 || height == 0 { return }
+    let theme = v.theme()
+    let method = v.width_method
+    let margin: u8 = if width > 20 { 1 } else { 0 }
+    let inner = width - margin.to_u16()
+    let cells = inner.to_u64()
+
+    let message = setup_clean(s.message)
+    let keys = setup_key_rows(s.mode, cells, 6)
+    let rows = setup_share_rows(
+        height,
+        if s.mode == .Browse { 0 } else { 1 },
+        setup_wrapped_rows(message, cells, method),
+        keys.len().to_u16(),
+    )
+
+    v.col(width: .fixed(width), height: .fixed(height), padding: .{ left: margin }, clip: true) { mut v =>
+        if rows.title > 0 {
+            v.row(width: .Fill, height: .fixed(1)) { mut v =>
+                v.text("Board setup", width: .Fill, foreground: theme.title.foreground, bold: true)
+                if setup_is_unsaved(s) { v.text("* unsaved", foreground: theme.warn.foreground) }
+            }
+        }
+        setup_draw_panes(s, inner, rows.header, rows.list, mut v)
+        if rows.flow > 0 { v.text(setup_fit_items(setup_flow_items(s.draft), cells, method), width: .Fill, height: .fixed(1)) }
+        if rows.hints > 0 {
+            v.text(
+                setup_fit_items(setup_hint_items(s.draft), cells, method),
+                width: .Fill, height: .fixed(1), foreground: theme.warn.foreground,
+            )
+        }
+        if rows.message > 0 {
+            v.text(message, width: .Fill, height: .fixed(rows.message), wrap: true, foreground: theme.warn.foreground, bold: true)
+        }
+        if rows.prompt > 0 { setup_draw_prompt(s, inner, mut v) }
+        let shown = if rows.keys.to_u64() < keys.len() { setup_key_rows(s.mode, cells, rows.keys.to_u64()) } else { keys.clone() }
+        for i in 0..rows.keys.to_u64() {
+            v.text(shown.get_cloned(i) ?? "", width: .Fill, height: .fixed(1), foreground: theme.quiet.foreground)
+        }
+    }
+}
+
+priv fn setup_draw_prompt<Msg>(s: SetupScreen, inner: u16, mut v: tui.View<Msg>) {
+    if s.mode == .Discarding {
+        v.text("Discard changes? y/n", width: .Fill, height: .fixed(1), foreground: v.theme.warn.foreground, bold: true)
+        return
+    }
+    let label = if s.mode == .Adding { "New column: " } else { "Rename to: " }
+    let label_width = if inner >= 24 { label.len().to_u16() } else { 0 }
+    let name = s.name.clone()
+    name.sync_scroll_with(inner - label_width, 1, v.width_method)
+    v.row(width: .Fill, height: .fixed(1)) { mut v =>
+        if label_width > 0 { v.text(label, width: .fixed(label_width), bold: true) }
+        tui.text_input_themed(mut v, "setup-name", mut name, "type a name")
+    }
+}
+
+/// Columns on the left and checkboxes on the right, or only the active side on a narrow screen.
+priv fn setup_draw_panes<Msg>(s: SetupScreen, inner: u16, header: u16, list: u16, mut v: tui.View<Msg>) {
+    let narrow = inner < 38
+    let left = if narrow { inner } else { setup_left_width(s.draft, inner, v.width_method) }
+    v.row(width: .Fill, height: .fixed(header + list)) { mut v =>
+        if !narrow || s.side == .Columns { setup_draw_columns(s, left, header, list, mut v) }
+        if !narrow || s.side == .Moves {
+            setup_draw_moves(s, if narrow { inner } else { inner - left }, header, list, mut v)
+        }
+    }
+}
+
+priv fn setup_left_width(d: SetupDraft, inner: u16, method: ui.tokens.WidthMethod) -> u16 {
+    let longest = 0u64
+    for column in d.columns { longest = std.num.max(longest, ui.tokens.str_width_with(setup_clean(column.name), method)) }
+    let wanted = longest + "${d.columns.len()}".len() + 5
+    std.num.clamp(wanted, 19, inner.to_u64() / 2).to_u16()
+}
+
+/// The first row to draw so that row `at` is among the `rows` drawn.
+priv fn setup_first_row(at: u64, rows: u64) -> u64 { (at + 1).saturating_sub(rows) }
+
+priv fn setup_draw_columns<Msg>(s: SetupScreen, width: u16, header: u16, list: u16, mut v: tui.View<Msg>) {
+    let count = s.draft.columns.len()
+    let digits = "$count".len()
+    let first = setup_first_row(s.selected, list.to_u64())
+    v.col(width: .fixed(width), height: .Fill) { mut v =>
+        if header > 0 { v.text("Columns", bold: true, height: .fixed(1)) }
+        for i in first..std.num.min(count, first + list.to_u64()) {
+            let number = "${i + 1}"
+            let pad = " ".repeat(digits - number.len())
+            let marker = if i == s.selected { ">" } else { " " }
+            let line = "$marker $pad$number ${setup_clean(s.draft.columns[i].name)}"
+            setup_draw_row(line, width, i == s.selected, s.side == .Columns, mut v)
+        }
+    }
+}
+
+priv fn setup_draw_moves<Msg>(s: SetupScreen, width: u16, header: u16, list: u16, mut v: tui.View<Msg>) {
+    let count = s.draft.columns.len()
+    let from = s.draft.columns.get_cloned(s.selected)
+    v.col(width: .fixed(width), height: .Fill) { mut v =>
+        if from is .Some(column) && count > 1 {
+            if header > 0 {
+                let room = std.num.max(width.to_u64().saturating_sub(28), 6)
+                let name = ui.tokens.fit_with(setup_clean(column.name), room, .Right, v.width_method)
+                v.text("  From \"$name\", tasks can move to", width: .Fill, height: .fixed(1), bold: true)
+            }
+            let first = setup_first_row(s.target, list.to_u64())
+            for target in first..std.num.min(count - 1, first + list.to_u64()) {
+                let to = s.draft.columns[setup_target_column(s.selected, target)]
+                let active = s.side == .Moves && target == s.target
+                let marker = if active { ">" } else { " " }
+                let tick = if column.next.contains(to.id) { "x" } else { " " }
+                setup_draw_row("$marker [$tick] ${setup_clean(to.name)}", width, active, true, mut v)
+            }
+        } else {
+            v.text("  Press o to add another column.", width: .Fill, height: .fixed(1))
+        }
+    }
+}
+
+/// One list row, leaving a gap before whatever is to its right.
+priv fn setup_draw_row<Msg>(line: str, width: u16, selected: bool, side_active: bool, mut v: tui.View<Msg>) {
+    let room = if width > 3 { width - 2 } else { width }
+    let background = if selected && side_active { v.theme.selected } else { tui.Color {} }
+    // Too narrow for a name: the marker says more than an ellipsis.
+    let shown = if width < 4 { line[0..1].clone() } else { line.clone() }
+    v.text(shown, width: .fixed(room), height: .fixed(1), bold: selected && side_active, background: background)
+}
+
+/// `Todo → Doing, Done` for every column that tasks can leave.
+priv fn setup_flow_items(d: SetupDraft) -> Vec<str> {
+    let items: Vec<str> = []
+    for column in d.columns {
+        let names: Vec<str> = []
+        for to in d.columns { if column.next.contains(to.id) { names.push(setup_clean(to.name)) } }
+        if !names.is_empty() { items.push("${setup_clean(column.name)} → ${std.text.join(names, ", ")}") }
+    }
+    items
+}
+
+priv fn setup_hint_items(d: SetupDraft) -> Vec<str> {
+    let items: Vec<str> = []
+    for i in 0..d.columns.len() {
+        let problems: Vec<str> = []
+        // New tasks start in the first column, so it needs no move into it.
+        if i > 0 && !d.can_enter(i) { problems.push("tasks can't enter") }
+        if d.columns[i].next.is_empty() { problems.push("tasks can't leave") }
+        if !problems.is_empty() { items.push("${setup_clean(d.columns[i].name)}: ${std.text.join(problems, ", ")}") }
+    }
+    items
+}
+
+/// The items on one line of at most `width` cells, ending in `+N more` when some don't fit.
+priv fn setup_fit_items(items: Vec<str>, width: u64, method: ui.tokens.WidthMethod) -> str {
+    let whole = std.text.join(items, "    ")
+    if ui.tokens.str_width_with(whole, method) <= width { return whole }
+
+    let shown = items.len() - 1
+    while shown > 0 {
+        let line = "${std.text.join(items.slice(0, shown), "    ")}${setup_more(items.len() - shown)}"
+        if ui.tokens.str_width_with(line, method) <= width { return line }
+        shown -= 1
+    }
+    let more = setup_more(items.len() - 1)
+    "${ui.tokens.fit_with(items[0], width.saturating_sub(more.len()), .Right, method)}$more"
+}
+
+priv fn setup_more(hidden: u64) -> str { if hidden == 0 { "" } else { "    +$hidden more" } }
+
+/// The key hints in at most `max_rows` rows; the least needed go first when they don't all fit.
+priv fn setup_key_rows(mode: SetupMode, width: u64, max_rows: u64) -> Vec<str> {
+    if mode == .Adding || mode == .Renaming { return setup_wrap_keys(["Enter accept", "Esc cancel"], width, max_rows) }
+    if mode == .Discarding { return setup_wrap_keys(["y discard", "n keep editing"], width, max_rows) }
+
+    let first = "j/k select  Tab switch side  Space toggle  o add  r rename"
+    if width >= first.len() && max_rows >= 2 { return [first, "J/K reorder  dd remove  s save  q back"] }
+    let by_place: Vec<str> = [
+        "j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back",
+    ]
+    let all = setup_wrap_keys(by_place, width, by_place.len())
+    if all.len() <= max_rows { return all }
+    let by_need: Vec<str> = [
+        "s save", "q back", "Tab switch side", "Space toggle", "o add", "r rename", "dd remove", "J/K reorder", "j/k select",
+    ]
+    setup_wrap_keys(by_need, width, max_rows)
+}
+
+priv fn setup_wrap_keys(keys: Vec<str>, width: u64, max_rows: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    for key in keys {
+        if row.is_empty() {
+            row = key.clone()
+        } else if row.len() + 2 + key.len() <= width {
+            row.push("  ")
+            row.push(key)
+        } else {
+            rows.push(row.clone())
+            row = key.clone()
+        }
+    }
+    rows.push(row)
+    rows.truncate(max_rows)
+    rows
+}
+
+/// How many rows `text` needs, up to 3.
+priv fn setup_wrapped_rows(text: str, width: u64, method: ui.tokens.WidthMethod) -> u16 {
+    let rows = 0u16
+    let at = 0u64
+    while at < text.len() && rows < 3 {
+        let _ = ui.tokens.next_wrapped_line_with(text, width, mut at, method)
+        rows += 1
+    }
+    rows
+}
