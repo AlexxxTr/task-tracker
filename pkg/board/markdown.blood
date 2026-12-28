@@ -1,0 +1,394 @@
+namespace board
+
+/// Draws `source` as GitHub-flavoured markdown, wrapped at `width` cells.
+pub fn draw_markdown<Msg>(source: str, width: u16, mut v: tui.View<Msg>) {
+    let text = md_layout(source, width.to_u64(), v.width_method, md_ink(v.theme))
+    if text.runs.is_empty() { return }
+    v.rich(width: .fixed(width)) { mut v =>
+        let start: u64 = 0
+        for run in text.runs {
+            v.span(text.text[start..run.end], run.style)
+            start = run.end
+        }
+    }
+}
+
+/// Text in which each run ends at a byte offset and starts where the previous one ends.
+@derive(std.Default)
+priv struct MdText {
+    text: str = "",
+    runs: Vec<MdRun> = [],
+}
+
+@derive(Copy)
+priv struct MdRun { end: u64, style: tui.Style }
+
+@derive(Copy)
+priv struct MdInk {
+    heading: tui.Style,
+    code: tui.Style,
+    link: tui.Style,
+    quiet: tui.Style,
+}
+
+priv fn md_ink(theme: tui.Theme) -> MdInk {
+    MdInk {
+        heading: tui.Style { foreground: theme.title.foreground, bold: true },
+        code: tui.Style.from_pen(theme.accent),
+        link: tui.Style { underline: true, ..tui.Style.from_pen(theme.link) },
+        quiet: tui.Style.from_pen(theme.quiet),
+    }
+}
+
+priv fn md_push(mut to: MdText, text: str, style: tui.Style) {
+    if text.is_empty() { return }
+    to.text.push(text)
+    to.runs.push(MdRun { end: to.text.len(), style })
+}
+
+/// Everything that comes from the source goes through here. Escape sequences can also be
+/// written as entities, so cleaning the source before parsing isn't enough.
+priv fn md_push_untrusted(mut to: MdText, bytes: [u8], style: tui.Style) {
+    let clean = std.bytes.Bytes.with_capacity(bytes.len)
+    terminal.push_sanitized(mut clean, std.text.from_utf8_lossy(bytes), false)
+    md_push(mut to, std.bytes.Bytes.into_str_lossy(move clean), style)
+}
+
+/// A quote or list item around the current block. `first` starts its first line, `rest` the others.
+priv struct MdFrame {
+    first: str,
+    rest: str,
+    cells: u64,
+    tight: bool = false,
+    started: bool = false,
+}
+
+priv struct MdPage {
+    out: MdText = MdText {},
+    frames: Vec<MdFrame> = [],
+    width: u64,
+    method: ui.tokens.WidthMethod,
+    ink: MdInk,
+    /// Nothing is drawn yet in the innermost frame.
+    fresh: bool = true,
+    /// Whether the list of the last closed item is tight; its next item doesn't say.
+    closed_tight: bool = false,
+}
+
+priv fn md_layout(source: str, width: u64, method: ui.tokens.WidthMethod, ink: MdInk) -> MdText {
+    if width == 0 { return MdText {} }
+    let page = MdPage { width, method, ink }
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for event in batch.events { md_block(mut page, event, batch, mut inlines) }
+    }
+    std.mem.take(mut page.out)
+}
+
+priv fn md_block(mut page: MdPage, event: md.Block, batch: md.Batch, mut inlines: md.Inlines) {
+    match event {
+        .Quote { count } => {
+            md_gap(mut page)
+            for _ in 0..count { md_open(mut page, "│ ", "│ ", false) }
+        }
+        .Item { kind, position, task } => {
+            let tight = match position {
+                .First { fit } => {
+                    md_gap(mut page)
+                    fit is .Tight
+                }
+                .Next => {
+                    if !page.closed_tight { md_start_line(mut page) }
+                    page.closed_tight
+                }
+            }
+            let marker = md_marker(kind, task)
+            md_open(mut page, marker, " ".repeat(ui.tokens.str_width_with(marker, page.method)), tight)
+        }
+        .EndQuote { count } | .EndList { count, .. } => for _ in 0..count { md_close(mut page) },
+        .EndItem => md_close(mut page),
+        .Heading { text, .. } => {
+            md_gap(mut page)
+            let heading = md_inline(text.slice(batch.text), false, page.ink.heading, page.ink, mut inlines)
+            md_wrap(mut page, heading, false)
+        }
+        .Para { text, .. } => {
+            md_gap(mut page)
+            let paragraph = md_inline(text.slice(batch.text), false, tui.Style {}, page.ink, mut inlines)
+            md_wrap(mut page, paragraph, false)
+        }
+        .Rule => {
+            md_gap(mut page)
+            md_start_line(mut page)
+            md_push(mut page.out, "─".repeat(md_room(page)), page.ink.quiet)
+        }
+        .Code { text, .. } => {
+            md_gap(mut page)
+            md_open(mut page, "  ", "  ", false)
+            md_literal(mut page, text.slice(batch.text), page.ink.code)
+            md_close(mut page)
+        }
+        .Raw { text } => {
+            md_gap(mut page)
+            md_literal(mut page, text.slice(batch.text), tui.Style {})
+        }
+        .Table { text, layout } => {
+            md_gap(mut page)
+            md_table(mut page, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines)
+        }
+    }
+}
+
+priv fn md_marker(kind: md.ListKind, task: md.TaskState) -> str {
+    let number = match kind { .Bullet => "", .Ordered { start } => "$start. " }
+    match task {
+        .Checked => "$number[x] ",
+        .Unchecked => "$number[ ] ",
+        .None => if number.is_empty() { "• " } else { number },
+    }
+}
+
+priv fn md_open(mut page: MdPage, first: str, rest: str, tight: bool) {
+    let cells = ui.tokens.str_width_with(first, page.method)
+    page.frames.push(MdFrame { first: first.clone(), rest: rest.clone(), cells, tight })
+    page.fresh = true
+}
+
+priv fn md_close(mut page: MdPage) {
+    let last = page.frames.len() - 1
+    if !page.frames[last].started { md_start_line(mut page) }
+    page.closed_tight = page.frames[last].tight
+    page.frames.truncate(last)
+}
+
+/// An empty line between two blocks, except in a tight list.
+priv fn md_gap(mut page: MdPage) {
+    let tight = !page.frames.is_empty() && page.frames[page.frames.len() - 1].tight
+    if !page.fresh && !tight { md_start_line(mut page) }
+}
+
+/// The innermost frames that fit in half the width, as the first one's index and their cells.
+/// The outer ones aren't drawn, so that deep nesting leaves room for text.
+priv fn md_drawn_frames(page: MdPage) -> (u64, u64) {
+    let limit = page.width - std.num.max<u64>(page.width / 2, 1)
+    let first = page.frames.len()
+    let cells: u64 = 0
+    while first > 0 && cells + page.frames[first - 1].cells <= limit {
+        first -= 1
+        cells += page.frames[first].cells
+    }
+    (first, cells)
+}
+
+/// The cells of a line that its frames leave for text; at least one.
+priv fn md_room(page: MdPage) -> u64 {
+    let (_, cells) = md_drawn_frames(page)
+    page.width - cells
+}
+
+priv fn md_start_line(mut page: MdPage) {
+    if !page.out.runs.is_empty() { md_push(mut page.out, "\n", tui.Style {}) }
+    let (first, _) = md_drawn_frames(page)
+    for i in first..page.frames.len() {
+        let frame = page.frames[i]
+        md_push(mut page.out, if frame.started { frame.rest } else { frame.first }, page.ink.quiet)
+    }
+    let i = page.frames.len()
+    while i > 0 && !page.frames[i - 1].started {
+        i -= 1
+        page.frames[i].started = true
+    }
+    page.fresh = false
+}
+
+/// Draws `text` in lines that fit. With `verbatim`, a line is only cut where it is full, so no
+/// spaces are lost.
+priv fn md_wrap(mut page: MdPage, text: MdText, verbatim: bool) {
+    let room = md_room(page)
+    let run: u64 = 0
+    let at: u64 = 0
+    while at <= text.text.len() {
+        let end = std.bytes.find_byte(text.text, at, text.text.len(), '\n')
+        md_start_line(mut page)
+        while at < end {
+            let (cut, next) = if verbatim {
+                let cut = md_full_line(text.text, at, end, room, page.method)
+                (cut, cut)
+            } else {
+                let line = ui.tokens.wrap_break_with(text.text, at, end, room, page.method)
+                (line.end, line.next)
+            }
+            md_push_part(mut page.out, text, at, cut, mut run)
+            at = next
+            if at < end { md_start_line(mut page) }
+        }
+        at = end + 1
+    }
+}
+
+/// Where a line of `room` cells that starts at `from` is full; it holds at least one character.
+priv fn md_full_line(text: str, from: u64, end: u64, room: u64, method: ui.tokens.WidthMethod) -> u64 {
+    let at = from
+    let cells: u64 = 0
+    while at < end {
+        let next = std.text.cluster_bounded(text, at, end).end
+        cells += ui.tokens.cluster_width_with(text, at, next, method)
+        if cells > room && at > from { break }
+        at = next
+    }
+    at
+}
+
+/// Copies bytes `from..end` with their styles. `run` is a cursor for calls with increasing offsets.
+priv fn md_push_part(mut to: MdText, text: MdText, from: u64, end: u64, mut run: u64) {
+    let at = from
+    while at < end {
+        while text.runs[run].end <= at { run += 1 }
+        let part_end = std.num.min<u64>(text.runs[run].end, end)
+        md_push(mut to, text.text[at..part_end], text.runs[run].style)
+        at = part_end
+    }
+}
+
+/// Draws code or HTML as it was written.
+priv fn md_literal(mut page: MdPage, source: [u8], style: tui.Style) {
+    let text = MdText {}
+    let at: u64 = 0
+    while at < source.len {
+        let end = std.bytes.find_byte(source, at, source.len, '\n')
+        if at > 0 { md_push(mut text, "\n", style) }
+        let line = std.text.from_utf8_lossy(source[at..end]).replace("\t", "    ")
+        md_push_untrusted(mut text, line, style)
+        at = end + 1
+    }
+    md_wrap(mut page, text, true)
+}
+
+priv struct MdInline {
+    out: MdText = MdText {},
+    base: tui.Style,
+    ink: MdInk,
+    em: u64 = 0,
+    strong: u64 = 0,
+    del: u64 = 0,
+    /// The addresses of the open links and images.
+    addresses: Vec<str> = [],
+}
+
+priv fn md_inline(source: [u8], cell: bool, base: tui.Style, ink: MdInk, mut inlines: md.Inlines) -> MdText {
+    let state = MdInline { base, ink }
+    if cell {
+        inlines.parse_cell(source) { event => md_inline_event(mut state, event) }
+    } else {
+        inlines.parse(source) { event => md_inline_event(mut state, event) }
+    }
+    std.mem.take(mut state.out)
+}
+
+priv fn md_inline_event(mut s: MdInline, event: md.Inline) {
+    match event {
+        .Text { text } | .Html { text } => {
+            let base = if s.addresses.is_empty() { s.base } else { s.ink.link }
+            md_push_untrusted(mut s.out, text, md_emphasised(s, base))
+        }
+        .Code { text } => md_push_untrusted(mut s.out, text, md_emphasised(s, s.ink.code)),
+        .Autolink { text, .. } => md_push_untrusted(mut s.out, text, md_emphasised(s, s.ink.link)),
+        .Open { tag } => match tag { .Em => s.em += 1, .Strong => s.strong += 1, .Del => s.del += 1 },
+        .Close { tag } => match tag { .Em => s.em -= 1, .Strong => s.strong -= 1, .Del => s.del -= 1 },
+        .Link { dest, .. } | .Image { dest, .. } => s.addresses.push(std.text.from_utf8_lossy(dest)),
+        .EndLink | .EndImage => {
+            let address = s.addresses.pop() ?? ""
+            if !address.is_empty() { md_push_untrusted(mut s.out, " ($address)", s.ink.quiet) }
+        }
+        .Break { kind } => md_push(mut s.out, if kind is .Hard { "\n" } else { " " }, s.base),
+    }
+}
+
+priv fn md_emphasised(s: MdInline, style: tui.Style) -> tui.Style {
+    tui.Style {
+        bold: style.bold || s.base.bold || s.strong > 0,
+        italic: style.italic || s.em > 0,
+        strike: style.strike || s.del > 0,
+        ..style
+    }
+}
+
+priv fn md_table(mut page: MdPage, source: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) {
+    let header: Vec<MdText> = []
+    for column in columns {
+        header.push(md_inline(column.cell.slice(source), true, tui.Style { bold: true }, page.ink, mut inlines))
+    }
+    let rows: Vec<Vec<MdText>> = []
+    let spans: Vec<md.Span> = []
+    let at = body
+    while at < source.len {
+        let end = std.bytes.find_byte(source, at, source.len, '\n')
+        let line = source[at..end]
+        md.split_table_row(line, mut spans)
+        let row: Vec<MdText> = []
+        for i in 0..std.num.min<u64>(spans.len(), columns.len) {
+            row.push(md_inline(spans[i].slice(line), true, tui.Style {}, page.ink, mut inlines))
+        }
+        rows.push(move row)
+        at = end + 1
+    }
+
+    let widths: Vec<u64> = []
+    for cell in header { widths.push(ui.tokens.str_width_with(cell.text, page.method)) }
+    for row in rows {
+        for i in 0..row.len() {
+            widths[i] = std.num.max<u64>(widths[i], ui.tokens.str_width_with(row[i].text, page.method))
+        }
+    }
+    let total = (widths.len() - 1) * 3
+    for width in widths { total += width }
+    if total > md_room(page) {
+        md_table_as_list(mut page, header, rows)
+        return
+    }
+
+    md_table_line(mut page, header, widths, columns)
+    md_start_line(mut page)
+    for i in 0..widths.len() {
+        if i > 0 { md_push(mut page.out, "─┼─", page.ink.quiet) }
+        md_push(mut page.out, "─".repeat(widths[i]), page.ink.quiet)
+    }
+    for row in rows { md_table_line(mut page, row, widths, columns) }
+}
+
+priv fn md_table_line(mut page: MdPage, cells: Vec<MdText>, widths: Vec<u64>, columns: [md.TableColumn]) {
+    md_start_line(mut page)
+    for i in 0..widths.len() {
+        if i > 0 { md_push(mut page.out, " │ ", page.ink.quiet) }
+        let used = if i < cells.len() { ui.tokens.str_width_with(cells[i].text, page.method) } else { 0 }
+        let spare = widths[i] - used
+        let left = match columns[i].align { .Right => spare, .Center => spare / 2, .Left | .None => 0 }
+        md_push(mut page.out, " ".repeat(left), tui.Style {})
+        if i < cells.len() { md_push_all(mut page.out, cells[i]) }
+        md_push(mut page.out, " ".repeat(spare - left), tui.Style {})
+    }
+}
+
+priv fn md_push_all(mut to: MdText, text: MdText) {
+    let run: u64 = 0
+    md_push_part(mut to, text, 0, text.text.len(), mut run)
+}
+
+/// For a table wider than the page: every cell on its own line, after its column's name.
+priv fn md_table_as_list(mut page: MdPage, header: Vec<MdText>, rows: Vec<Vec<MdText>>) {
+    if rows.is_empty() {
+        for name in header { md_wrap(mut page, name, false) }
+        return
+    }
+    let names: Vec<str> = []
+    for name in header { names.push(ui.tokens.fit_with(name.text, md_room(page), .Right, page.method)) }
+    for r in 0..rows.len() {
+        if r > 0 { md_start_line(mut page) }
+        for i in 0..rows[r].len() {
+            if rows[r][i].text.is_empty() { continue }
+            let line = MdText {}
+            if !names[i].is_empty() { md_push(mut line, "${names[i]}: ", tui.Style { bold: true }) }
+            md_push_all(mut line, rows[r][i])
+            md_wrap(mut page, line, false)
+        }
+    }
+}
