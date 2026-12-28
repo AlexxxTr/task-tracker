@@ -1,0 +1,353 @@
+namespace board
+
+/// Sent to the terminal loop when the stored board or tasks changed.
+@derive(Copy)
+enum AppMsg { Changed }
+
+/// A task to open in the editor. `id` is `.None` for a new task.
+struct AppEdit {
+    id: Option<u64>,
+    version: u64, // the task version the edit starts from
+    draft: core.TaskDraft,
+}
+
+/// Text that couldn't be saved. `id` is `.None` when only a new task can take it.
+priv struct AppKeptText { id: Option<u64>, path: str }
+
+priv enum AppScreen {
+    Board,
+    Task { view: TaskScreen },
+    Setup { view: SetupScreen },
+}
+
+/// Every screen and what its actions do, without the terminal.
+struct App {
+    priv status: str,
+    priv board: BoardScreen,
+    priv screen: AppScreen, // drawn over the board
+    priv edit: Option<AppEdit>, // waits for the terminal loop to stop
+    priv kept: Vec<AppKeptText>, // oldest first
+}
+
+fn App.open(status: str) -> App needs { api.TrackerApi } {
+    let nothing = core.Board { version: 0, columns: [] }
+    let a = App { status: status.clone(), board: BoardScreen.new(nothing, []), screen: .Board, edit: .None, kept: [] }
+    a.reload()
+    a
+}
+
+/// `.Quit` ends the terminal loop: for good, or for the editor when `take_edit` gives something.
+fn App.on_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerApi } {
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Board => app_on_board_key(mut a, ev),
+        .Task(view) => {
+            let action = view.on_key(ev)
+            if action == .Back { return .Redraw }
+            a.screen = .Task(view)
+            match action {
+                .Edit(id) => app_start_edit(mut a, id),
+                .Redraw => .Redraw,
+                .None | .Back => .None,
+            }
+        },
+        .Setup(view) => {
+            let action = view.on_key(ev)
+            if action == .Leave { return .Redraw }
+            a.screen = .Setup(view)
+            match action {
+                .Save(edit) => {
+                    app_save_board(mut a, edit)
+                    .Redraw
+                },
+                .Redraw => .Redraw,
+                .None | .Leave => .None,
+            }
+        },
+    }
+}
+
+fn App.on_message(mut a: App, msg: AppMsg) -> tui.Action needs { api.TrackerApi } {
+    match msg { .Changed => a.reload() }
+    .Redraw
+}
+
+fn App.draw(mut a: App, mut v: tui.View<AppMsg>) {
+    let width = v.cols
+    let height = v.rows
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Board => draw_board(a.board, app_status_line(a), width, height, mut v),
+        .Task(view) => {
+            // One cell of indent, and one for the scrollbar.
+            let text_width = width - std.num.min(width, 2)
+            let source = view.task.description.clone()
+            draw_task(mut view, width, height, mut v) { mut v => draw_markdown(source, text_width, mut v) }
+            a.screen = .Task(view)
+        },
+        .Setup(view) => {
+            draw_setup(view, width, height, mut v)
+            a.screen = .Setup(view)
+        },
+    }
+}
+
+/// The edit that the last key asked for, once.
+fn App.take_edit(mut a: App) -> Option<AppEdit> { std.mem.replace(mut a.edit, .None) }
+
+/// Saves what came out of the editor. The file is deleted only after its text is stored.
+fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.TrackerApi, std.sys.Fs } {
+    match outcome {
+        .Unchanged => a.reload(),
+        .Failed { reason, path } => {
+            a.reload()
+            app_refuse_edit(mut a, edit.id, reason, path)
+        },
+        .Edited { draft, path } => match move (try app_store_edit(edit, draft)) {
+            .Ok(task) => {
+                discard_edit(path)
+                a.reload()
+                a.board.select_task(task.id)
+                app_forget_kept(mut a, edit.id)
+            },
+            .Err(error) => {
+                a.reload()
+                // A deleted task can't take the text any more, but a new one can.
+                app_refuse_edit(mut a, if error == .NotFound { .None } else { edit.id }, "Not saved: ${error_text(error)}", path)
+            },
+        },
+    }
+}
+
+/// Reads the newest data into every screen, except for the draft on the setup screen.
+priv fn App.reload(mut a: App) needs { api.TrackerApi } {
+    let data = match move (try app_read()) {
+        .Ok(data) => data,
+        .Err(error) => return app_tell(mut a, error_text(error)),
+    }
+    a.board.refresh(data.board, data.tasks)
+    if a.screen is .Task(view) {
+        let old = view.task.clone()
+        let found = data.tasks.find_index { task => task.id == old.id }
+        if found is .Some(at) {
+            app_show_task(mut a, data.tasks[at])
+        } else {
+            a.screen = .Board
+            app_tell(mut a, "\"${old.summary}\" was deleted")
+        }
+    }
+}
+
+/// Replaces the task on the task screen without losing its scroll position.
+priv fn app_show_task(mut a: App, task: core.Task) {
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Task(view) => {
+            view.task = task.clone()
+            a.screen = .Task(view)
+        },
+        other => { a.screen = other },
+    }
+}
+
+/// Shows `text` until the next key. The task view has no place for it, so there it waits for the board.
+priv fn app_tell(mut a: App, text: str) {
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Setup(view) => {
+            view.set_message(text)
+            a.screen = .Setup(view)
+        },
+        other => {
+            a.board.set_message(text)
+            a.screen = other
+        },
+    }
+}
+
+priv fn app_status_line(a: App) -> str {
+    if a.kept.is_empty() { return a.status.clone() }
+    let more = if a.kept.len() > 1 { " (+${a.kept.len() - 1} more)" } else { "" }
+    "Unsaved text: ${a.kept[a.kept.len() - 1].path}$more  ${a.status}"
+}
+
+priv fn app_on_board_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerApi } {
+    match a.board.on_key(ev) {
+        .None => return .None,
+        .Redraw => (),
+        .Quit => return .Quit,
+        .Reload => a.reload(),
+        .CreateTask => {
+            a.edit = .Some(AppEdit { id: .None, version: 0, draft: core.TaskDraft { summary: "", description: "" } })
+            return .Quit
+        },
+        .EditTask(id) => return app_start_edit(mut a, id),
+        .OpenTask(id) => match move (try api.TrackerApi.get_task(id)) {
+            .Ok(task) => { a.screen = .Task(TaskScreen.new(task)) },
+            .Err(error) => app_refuse(mut a, error),
+        },
+        .MoveTask { id, column } => match move (try api.TrackerApi.move_task(id, core.MoveTo { column })) {
+            .Ok(_) => a.reload(),
+            .Err(error) => app_refuse(mut a, error),
+        },
+        .DeleteTask(id) => match move (try api.TrackerApi.delete_task(id)) {
+            .Ok(_) => a.reload(),
+            .Err(error) => app_refuse(mut a, error),
+        },
+        .OpenSetup => match move (try app_read()) {
+            .Ok(data) => { a.screen = .Setup(SetupScreen.new(data.board, data.tasks)) },
+            .Err(error) => app_refuse(mut a, error),
+        },
+    }
+    .Redraw
+}
+
+/// Shows why something was refused, over the data that explains it.
+priv fn app_refuse(mut a: App, error: api.Error) needs { api.TrackerApi } {
+    a.reload()
+    app_tell(mut a, error_text(error))
+}
+
+priv fn app_start_edit(mut a: App, id: u64) -> tui.Action needs { api.TrackerApi } {
+    match move (try api.TrackerApi.get_task(id)) {
+        .Ok(task) => {
+            let draft = core.TaskDraft { summary: task.summary.clone(), description: task.description.clone() }
+            a.edit = .Some(AppEdit { id: .Some(id), version: task.version, draft })
+            .Quit
+        },
+        .Err(error) => {
+            a.screen = .Board
+            app_refuse(mut a, error)
+            .Redraw
+        },
+    }
+}
+
+priv fn app_store_edit(edit: AppEdit, draft: core.TaskDraft) -> core.Task needs { api.TrackerApi } fails { api.Error } {
+    let .Some(id) = edit.id else { return api.TrackerApi.create_task(draft)? }
+    api.TrackerApi.edit_task(id, core.TaskEdit {
+        version: edit.version, summary: draft.summary.clone(), description: draft.description.clone(),
+    })?
+}
+
+/// Shows `reason` on the board, and keeps showing where the text is. `path` is empty when no file was kept.
+priv fn app_refuse_edit(mut a: App, id: Option<u64>, reason: str, path: str) {
+    a.screen = .Board
+    if path.is_empty() { return app_tell(mut a, reason) }
+    a.kept.push(AppKeptText { id, path: path.clone() })
+    app_tell(mut a, "$reason (your text is in $path)")
+}
+
+/// Stops showing the kept texts of a task that has now been saved, naming the last one once more.
+priv fn app_forget_kept(mut a: App, id: Option<u64>) {
+    let last: Option<str> = .None
+    for text in a.kept { if text.id == id { last = .Some(text.path.clone()) } }
+    let .Some(path) = last else { return }
+    a.kept.retain { text => text.id != id }
+    app_tell(mut a, "Saved (your earlier text is still in $path)")
+}
+
+priv fn app_save_board(mut a: App, edit: core.BoardEdit) needs { api.TrackerApi } {
+    match move (try api.TrackerApi.replace_board(edit)) {
+        .Ok(_) => {
+            a.screen = .Board
+            a.reload()
+            app_tell(mut a, "Board saved")
+        },
+        .Err(.Conflict) => {
+            a.reload()
+            app_tell(mut a, "Not saved: the board was changed elsewhere. To redo your changes, press q to go back, then open :board again")
+        },
+        .Err(error) => {
+            a.reload()
+            app_tell(mut a, "Not saved: ${error_text(error)}")
+        },
+    }
+}
+
+/// What went wrong, for people. It can hold text from tasks and columns, so sanitise it before printing.
+pub fn error_text(error: api.Error) -> str {
+    match error {
+        .NotFound => "The task was deleted elsewhere",
+        .Conflict => "It was changed elsewhere",
+        .ColumnInUse { name } => "\"$name\" still has tasks",
+        .MoveRefused { reason } | .Invalid { reason } | .Unavailable { reason } => reason.clone(),
+    }
+}
+
+@derive(Eq)
+struct AppData { board: core.Board, tasks: Vec<core.Task> }
+
+/// The board and the tasks as they were at one moment, unless the board keeps changing.
+fn app_read() -> AppData needs { api.TrackerApi } fails { api.Error } {
+    let board = api.TrackerApi.get_board()?
+    let tasks = api.TrackerApi.list_tasks()?
+    for _ in 0..3 {
+        let after = api.TrackerApi.get_board()?
+        if after.version == board.version { break }
+        board = after
+        tasks = api.TrackerApi.list_tasks()?
+    }
+    AppData { board, tasks }
+}
+
+/// The last answer the watcher got.
+struct AppSeen { priv last: Option<Result<AppData, api.Error>> }
+
+fn AppSeen.new() -> AppSeen { AppSeen { last: .None } }
+
+/// Whether `now` differs from the last answer, which it replaces.
+fn AppSeen.is_new(mut s: AppSeen, move now: Result<AppData, api.Error>) -> bool {
+    let next = Option.Some(now)
+    if s.last == next { return false }
+    s.last = next
+    true
+}
+
+priv const APP_WATCH_EVERY_MS: i64 = 1000
+
+/// Checks once a second for changes until its scope is cancelled. It sends no data: what it read
+/// may be older than a change made on screen meanwhile, so the terminal loop reads again.
+fn app_watch(inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
+    needs { api.TrackerApi, std.tasks.Tasks, terminal.TermWakeSys } {
+    let seen = AppSeen.new()
+    while true {
+        if seen.is_new(try app_read()) {
+            // A full inbox already holds a message that will be handled after this change.
+            let _ = inbox.try_send(.Changed)
+            let _ = waker.wake()
+        }
+        if (try std.tasks.sleep(std.time.millis(APP_WATCH_EVERY_MS))) is .Err(_) { return }
+    }
+}
+
+/// Runs the board in the terminal until the user quits. `api_status` is shown on its last line.
+/// Gives 0, or 1 when the terminal can't be used.
+pub fn run(api_status: str) -> u8
+    needs {
+        api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<AppMsg>(1)
+    defer std.sync.Channel.release(inbox)
+    let app = App.open(api_status)
+
+    scope {
+        let watcher = fork { app_watch(inbox, waker) }
+        defer std.tasks.Task.cancel(move watcher)
+        while true {
+            let config = tui.RunConfig { title: "tracker", mouse: false }
+            let rt = tui.Runtime.new<AppMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            let status = tui.run(
+                mut rt, mut app, config, wake, inbox,
+                { mut a, mut v => a.draw(mut v) },
+                { mut a, move msg => a.on_message(msg) },
+                { mut a, ev, _ => a.on_key(ev) },
+            )
+            if status != 0 { return 1 }
+            let .Some(edit) = app.take_edit() else { return 0 }
+            let outcome = edit_in_editor(edit.draft)
+            app.finish_edit(edit, outcome)
+        }
+        0
+    }
+}

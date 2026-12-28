@@ -1,0 +1,86 @@
+namespace task_tracker
+
+/// Reads `words`, and gives what was started, the exit code, and what went to stdout and stderr.
+priv fn read_captured(words: Vec<str>) -> (Start, str, str) fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let start = read_args(words)
+        (start, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn runs(words: Vec<str>, want: Options) -> bool fails { std.Malformed } {
+    let (start, out, err) = read_captured(words)?
+    start == Start.Run(want.clone()) && out.is_empty() && err.is_empty()
+}
+
+/// Whether `words` are refused with exit code 2 and with `reason` and the usage on stderr only.
+priv fn is_refused(words: Vec<str>, reason: str) -> bool fails { std.Malformed } {
+    let (start, out, err) = read_captured(words)?
+    start == Start.Exit(2) && out.is_empty() && err.starts_with("tracker: $reason\n") && err.contains("Usage: tracker")
+}
+
+test "each command chooses its parts" {
+    assert runs([], Options { mode: .BoardAndApi, port: 8080, db: .None })?
+    assert runs(["board"], Options { mode: .BoardOnly, port: 8080, db: .None })?
+    assert runs(["serve"], Options { mode: .ApiOnly, port: 8080, db: .None })?
+}
+
+test "options work before and after the command, and with an equals sign" {
+    let want = Options { mode: .ApiOnly, port: 9000, db: .Some("/tmp/a b.db") }
+    assert runs(["serve", "--port", "9000", "--db", "/tmp/a b.db"], want)?
+    assert runs(["--port", "9000", "--db", "/tmp/a b.db", "serve"], want)?
+    assert runs(["--port=9000", "serve", "--db=/tmp/a b.db"], want)?
+}
+
+test "the lowest and highest ports are accepted" {
+    assert runs(["--port", "1"], Options { mode: .BoardAndApi, port: 1, db: .None })?
+    assert runs(["--port", "65535"], Options { mode: .BoardAndApi, port: 65535, db: .None })?
+}
+
+test "a wrong port is refused" {
+    for port in ["0", "65536", "text", "-1", "", "99999999999999999999999"] {
+        assert is_refused(["--port", port.clone()], "--port needs a number from 1 to 65535")?
+    }
+    assert is_refused(["--port"], "--port needs a number from 1 to 65535")?
+}
+
+test "a missing database path is refused" {
+    assert is_refused(["--db"], "--db needs a file path")?
+    assert is_refused(["--db", ""], "--db needs a file path")?
+}
+
+test "unknown words are refused" {
+    assert is_refused(["bord"], "unknown argument \"bord\"")?
+    assert is_refused(["--ports", "1"], "unknown argument \"--ports\"")?
+    assert is_refused(["board", "serve"], "unknown argument \"serve\"")?
+}
+
+test "control codes in an unknown word don't reach the terminal" {
+    let (_, _, err) = read_captured(["\u{1b}[2J"])?
+    assert err.contains("unknown argument") && !err.contains("\u{1b}")
+}
+
+test "help goes to stdout" {
+    for word in ["--help", "-h"] {
+        let (start, out, err) = read_captured(["serve", word.clone()])?
+        assert start == Start.Exit(0)
+        assert out.starts_with("Usage: tracker")
+        assert err.is_empty()
+    }
+}
+
+test "the database is in the data folder" {
+    assert default_db_path(.Some("/data"), .Some("/home/me")) == .Some("/data/tracker/tracker.db")
+    assert default_db_path(.None, .Some("/home/me")) == .Some("/home/me/.local/share/tracker/tracker.db")
+}
+
+test "a relative or empty XDG_DATA_HOME is ignored" {
+    for xdg in ["data", "./data", ""] {
+        assert default_db_path(.Some(xdg.clone()), .Some("/home/me")) == .Some("/home/me/.local/share/tracker/tracker.db")
+    }
+}
+
+test "without any home folder there is no default database" {
+    assert default_db_path(.None, .None) == .None
+    assert default_db_path(.Some("data"), .Some("")) == .None
+}

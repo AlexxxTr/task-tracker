@@ -1,3 +1,88 @@
 namespace task_tracker
 
-pub fn main() -> u8 { 0 }
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys,
+    } {
+        let options = match read_args(std.os.args()) {
+            .Exit(code) => return code,
+            .Run(options) => options,
+        }
+        let chosen = if options.db is .Some(_) { options.db.clone() } else {
+            default_db_path(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+        }
+        let .Some(path) = chosen else { return complain("no home folder for the database; use --db FILE") }
+        if (try store.prepare(path)) is .Err(error) {
+            return complain("can't open the database $path: ${board.error_text(error)}")
+        }
+        provide { store.Sqlite(path) } {
+            match options.mode {
+                .BoardAndApi => run_board_and_api(options.port),
+                .BoardOnly => run_board("API off"),
+                .ApiOnly => run_api(options.port),
+            }
+        }
+    }
+}
+
+/// Prints `reason` and gives the exit code for a failure.
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tracker: ${terminal.sanitize(reason)}")
+    1
+}
+
+priv fn run_board_and_api(port: u16) -> u8
+    needs {
+        api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+    let listener = try { http.listen(port)? } catch {
+        std.sys.IoError { kind, .. } => return run_board("API off: ${listen_problem(port, kind)}"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let problem = std.sync.Mutex.new<Option<str>>(.None)
+    let code = scope {
+        let server = fork { serve_beside_board(listener, problem) }
+        defer std.tasks.Task.cancel(move server)
+        run_board("API :$port")
+    }
+    // Not earlier: while the board is open, this would corrupt the screen.
+    if std.sync.Mutex.into_inner(move problem) is .Some(reason) { return complain("the API stopped: $reason") }
+    code
+}
+
+/// Serves the API until its scope is cancelled. Leaves the reason in `problem` if it stops by itself.
+priv fn serve_beside_board(listener: std.os.Fd, problem: std.sync.Mutex<Option<str>>)
+    needs { api.TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { api.serve(listener)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Other(std.os.ECANCELED) { problem.with { mut p => p = .Some(kind.message()) } }
+        },
+    }
+}
+
+priv fn run_board(api_status: str) -> u8
+    needs {
+        api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+    if board.run(api_status) == 0 { 0 } else { complain("the board needs a working terminal") }
+}
+
+priv fn run_api(port: u16) -> u8
+    needs { api.TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let listener = try { http.listen(port)? } catch {
+        std.sys.IoError { kind, .. } => return complain(listen_problem(port, kind)),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("tracker: serving on http://127.0.0.1:$port, Ctrl-C stops")
+    try { api.serve_on_signals(listener)?; 0 } catch {
+        std.sys.IoError { kind, .. } => complain("the API stopped: ${kind.message()}"),
+    }
+}
+
+priv fn listen_problem(port: u16, kind: std.sys.IoKind) -> str {
+    if kind == .Other(std.os.EADDRINUSE) { "port $port in use" } else { "can't use port $port: ${kind.message()}" }
+}

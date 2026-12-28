@@ -1,0 +1,544 @@
+namespace board
+
+/// A tracker whose storage always fails.
+priv layer AppBrokenTracker: api.TrackerApi {
+    fn list_tasks() -> Vec<core.Task> fails { api.Error } { fail app_test_broken() }
+    fn get_task(id: u64) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn create_task(draft: core.TaskDraft) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn edit_task(id: u64, edit: core.TaskEdit) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { api.Error } { fail app_test_broken() }
+    fn delete_task(id: u64) fails { api.Error } { fail app_test_broken() }
+    fn get_board() -> core.Board fails { api.Error } { fail app_test_broken() }
+    fn replace_board(edit: core.BoardEdit) -> core.Board fails { api.Error } { fail app_test_broken() }
+}
+
+priv fn app_test_broken() -> api.Error { .Unavailable { reason: "The disk is on fire" } }
+
+priv fn app_test_draft(summary: str, description: str = "") -> core.TaskDraft {
+    core.TaskDraft { summary: summary.clone(), description: description.clone() }
+}
+
+/// Types `keys` one by one, with `\n` for Enter and `\t` for Tab, and gives the last action.
+priv fn app_type(mut a: App, keys: str) -> tui.Action needs { api.TrackerApi } {
+    let last = tui.Action.None
+    for c: u32 in keys.chars() {
+        let code = if c == '\n' { terminal.KEY_ENTER } else if c == '\t' { terminal.KEY_TAB } else { c }
+        last = a.on_key(terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS })
+    }
+    last
+}
+
+priv fn app_drawn(mut a: App) -> tui.TestApp<AppMsg> {
+    let screen = tui.TestApp.new<AppMsg>(100, 24)
+    let _ = screen.draw { mut v => a.draw(mut v) }
+    screen
+}
+
+priv fn app_shows(mut a: App, text: str) -> bool { app_drawn(mut a).contains(text) }
+
+/// The screen as one line, so that wrapped messages read as written.
+priv fn app_words(mut a: App) -> str {
+    let words: Vec<str> = []
+    for line in app_drawn(mut a).text().lines() { words.push(line.trim()) }
+    std.text.join(words, " ")
+}
+
+/// Presses `keys`, which must open the editor, and returns what to edit.
+priv fn app_begin_edit(mut a: App, keys: str) -> AppEdit needs { api.TrackerApi, std.test.Asserts } {
+    assert app_type(mut a, keys) == .Quit
+    let edit = a.take_edit()
+    assert edit is .Some(_)
+    edit ?? AppEdit { id: .None, version: 0, draft: app_test_draft("no edit") }
+}
+
+/// The path of a file in `dir` that stands for the one the editor left.
+priv fn app_edited_file(dir: std.r#test.TempDir, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = dir.join(name)?
+    std.sys.write_text(path, "typed text")?
+    path
+}
+
+priv fn app_test_edited(summary: str, path: str) -> EditOutcome {
+    .Edited { draft: app_test_draft(summary, "New text"), path: path.clone() }
+}
+
+test "a new task is stored in the first column and selected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(app_test_draft("First"))?
+            let a = App.open("API :8080")
+            assert app_shows(mut a, "API :8080")
+
+            let edit = app_begin_edit(mut a, "o")
+            assert edit.draft == app_test_draft("")
+            let file = app_edited_file(dir, "edit.md")?
+            a.finish_edit(edit, app_test_edited("Second", file))
+
+            let tasks = api.TrackerApi.list_tasks()?
+            assert tasks.len() == 2
+            assert tasks[1].summary == "Second" && tasks[1].description == "New text" && tasks[1].column == "todo"
+            assert app_shows(mut a, "> Second")
+            assert !std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "an edit starts from the newest text and is stored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Old"))?
+            let a = App.open("")
+            let _ = api.TrackerApi.edit_task(task.id, core.TaskEdit { version: 1, summary: "Newer", description: "Body" })?
+
+            let edit = app_begin_edit(mut a, "e")
+            assert edit.draft == app_test_draft("Newer", "Body")
+            let file = app_edited_file(dir, "edit.md")?
+            a.finish_edit(edit, app_test_edited("Newest", file))
+
+            assert api.TrackerApi.get_task(task.id)?.summary == "Newest"
+            assert app_shows(mut a, "> Newest")
+            assert !std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "editing from the task view returns to it with the new text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(app_test_draft("Old", "Some **bold** text"))?
+            let a = App.open("")
+            assert app_type(mut a, "\n") == .Redraw
+            assert app_shows(mut a, "Some bold text")
+
+            let edit = app_begin_edit(mut a, "e")
+            a.finish_edit(edit, app_test_edited("Newest", app_edited_file(dir, "edit.md")?))
+            assert app_drawn(mut a).row(0) == " Newest"
+            assert app_shows(mut a, "New text")
+            assert app_type(mut a, "q") == .Redraw
+            assert app_shows(mut a, "Todo (1)")
+        }
+    }
+}
+
+test "an unchanged edit changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Same"))?
+            let a = App.open("")
+            let edit = app_begin_edit(mut a, "e")
+            a.finish_edit(edit, .Unchanged)
+            let create = app_begin_edit(mut a, "o")
+            a.finish_edit(create, .Unchanged)
+            assert api.TrackerApi.list_tasks()? == [task]
+        }
+    }
+}
+
+test "a task moves and stays selected, and can be deleted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Walk"))?
+            let _ = api.TrackerApi.create_task(app_test_draft("Stay"))?
+            let a = App.open("")
+            assert app_type(mut a, "L") == .Redraw
+            assert api.TrackerApi.get_task(task.id)?.column == "doing"
+            assert app_shows(mut a, "Doing (1)") && app_shows(mut a, "> Walk")
+
+            assert app_type(mut a, "ddy") == .Redraw
+            assert (try api.TrackerApi.get_task(task.id)) is .Err(.NotFound)
+            assert app_shows(mut a, "Doing (0)") && !app_shows(mut a, "Walk")
+        }
+    }
+}
+
+test "a saved board is stored and shown" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            app_type(mut a, ":board\n")
+            assert app_shows(mut a, "Board setup")
+            app_type(mut a, "oReview\ns")
+            let names = api.TrackerApi.get_board()?.columns.map { column => column.name.clone() }
+            assert names == ["Todo", "Review", "Doing", "Done"]
+            assert app_shows(mut a, "Review (0)") && app_shows(mut a, "Board saved")
+        }
+    }
+}
+
+test "a column that gained a task can't be removed, and the draft stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            app_type(mut a, ":board\ndd")
+            let task = api.TrackerApi.create_task(app_test_draft("Late"))?
+            app_type(mut a, "s")
+            assert app_shows(mut a, "\"Todo\" still has tasks")
+            assert app_shows(mut a, "* unsaved")
+
+            // Once the column is empty, the same draft can be saved.
+            api.TrackerApi.delete_task(task.id)?
+            app_type(mut a, "s")
+            assert api.TrackerApi.get_board()?.columns.len() == 2
+        }
+    }
+}
+
+test "a board changed elsewhere refuses the draft, keeps it and says how to go on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            app_type(mut a, ":board\noMine\n")
+            let columns = core.default_board().columns
+            columns[0].name = "Theirs"
+            let _ = api.TrackerApi.replace_board(core.BoardEdit { version: 1, columns })?
+
+            app_type(mut a, "s")
+            let words = app_words(mut a)
+            assert words.contains("changed elsewhere")
+            assert words.contains("press q to go back, then open :board again")
+            assert words.contains("Mine") && words.contains("* unsaved")
+            assert api.TrackerApi.get_board()?.columns[0].name == "Theirs"
+
+            // Doing what it says works.
+            app_type(mut a, "qy:board\n")
+            assert app_shows(mut a, "Theirs") && !app_shows(mut a, "Mine")
+            app_type(mut a, "oMine\ns")
+            assert api.TrackerApi.get_board()?.columns.len() == 4
+        }
+    }
+}
+
+test "a task changed while it was edited keeps both texts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Shared"))?
+            let a = App.open("API :8080")
+            let edit = app_begin_edit(mut a, "e")
+            let _ = api.TrackerApi.edit_task(task.id, core.TaskEdit { version: 1, summary: "Theirs", description: "" })?
+            let file = app_edited_file(dir, "edit.md")?
+            a.finish_edit(edit, app_test_edited("Mine", file))
+
+            assert api.TrackerApi.get_task(task.id)?.summary == "Theirs"
+            assert std.sys.Fs.read_text(file)? == "typed text"
+            let words = app_words(mut a)
+            assert words.contains("changed elsewhere") && words.contains(file)
+            assert words.contains("Theirs")
+
+            // The path outlives the message, until the task is saved after all.
+            app_type(mut a, "j")
+            assert app_shows(mut a, "Unsaved text: $file")
+            let again = app_begin_edit(mut a, "e")
+            assert again.draft.summary == "Theirs"
+            a.finish_edit(again, app_test_edited("Merged", app_edited_file(dir, "again.md")?))
+            assert api.TrackerApi.get_task(task.id)?.summary == "Merged"
+            let after = app_words(mut a)
+            assert after.contains("Saved") && after.contains(file)
+            app_type(mut a, "j")
+            assert !app_shows(mut a, file)
+            assert std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "a task deleted while it was edited keeps the text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Doomed"))?
+            let a = App.open("")
+            app_type(mut a, "\n")
+            let edit = app_begin_edit(mut a, "e")
+            api.TrackerApi.delete_task(task.id)?
+            let file = app_edited_file(dir, "edit.md")?
+            a.finish_edit(edit, app_test_edited("Mine", file))
+            assert std.sys.Fs.exists(file)?
+            let words = app_words(mut a)
+            assert words.contains("Todo (0)") && words.contains("deleted") && words.contains(file)
+
+            // Another edit doesn't hide where the text is.
+            let create = app_begin_edit(mut a, "o")
+            a.finish_edit(create, .Unchanged)
+            assert app_shows(mut a, "Unsaved text: $file")
+        }
+    }
+}
+
+test "an edit that failed shows the reason and the kept file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            let edit = app_begin_edit(mut a, "o")
+            a.finish_edit(edit, .Failed { reason: "The first line must be the summary", path: "/tmp/kept.md" })
+            let words = app_words(mut a)
+            assert words.contains("The first line must be the summary") && words.contains("/tmp/kept.md")
+
+            let other = app_begin_edit(mut a, "o")
+            a.finish_edit(other, .Failed { reason: "Can't start nvim", path: "" })
+            assert app_shows(mut a, "Can't start nvim")
+            app_type(mut a, "j")
+            assert app_shows(mut a, "Unsaved text: /tmp/kept.md")
+            let third = app_begin_edit(mut a, "o")
+            a.finish_edit(third, .Failed { reason: "Bad", path: "/tmp/second.md" })
+            app_type(mut a, "j")
+            assert app_shows(mut a, "Unsaved text: /tmp/second.md (+1 more)")
+        }
+    }
+}
+
+test "actions on a task that is gone say so" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            for keys in ["e", "\n", "L", "ddy"] {
+                let task = api.TrackerApi.create_task(app_test_draft("Gone"))?
+                let a = App.open("")
+                api.TrackerApi.delete_task(task.id)?
+                assert app_type(mut a, keys) == .Redraw
+                assert a.take_edit() is .None
+                assert app_shows(mut a, "Todo (0)") && app_shows(mut a, "deleted")
+            }
+        }
+    }
+}
+
+test "a move refused by a newer board shows why" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(app_test_draft("Stuck"))?
+            let a = App.open("")
+            let columns = core.default_board().columns
+            columns[0].next = ["done"]
+            let _ = api.TrackerApi.replace_board(core.BoardEdit { version: 1, columns })?
+            app_type(mut a, "L")
+            assert app_shows(mut a, "Todo can't move to Doing")
+            // The screen already has the new flow.
+            app_type(mut a, "L")
+            assert app_shows(mut a, "Done (1)")
+        }
+    }
+}
+
+test "another connection's change appears and the selection stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let first = api.TrackerApi.create_task(app_test_draft("First"))?
+            let _ = api.TrackerApi.create_task(app_test_draft("Second"))?
+            let a = App.open("")
+            app_type(mut a, "j")
+            api.TrackerApi.delete_task(first.id)?
+            let _ = api.TrackerApi.create_task(app_test_draft("Third"))?
+            assert !app_shows(mut a, "Third")
+            assert a.on_message(.Changed) == .Redraw
+            assert app_shows(mut a, "Third") && !app_shows(mut a, "First") && app_shows(mut a, "> Second")
+        }
+    }
+}
+
+test "a change elsewhere leaves an open prompt and a setup draft alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(app_test_draft("Mine"))?
+            let a = App.open("")
+            app_type(mut a, "dd")
+            let _ = api.TrackerApi.create_task(app_test_draft("Theirs"))?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "Delete \"Mine\"? y/n") && app_shows(mut a, "Theirs")
+
+            app_type(mut a, "n:board\noHalf typed")
+            let _ = api.TrackerApi.create_task(app_test_draft("Late"))?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "New column: Half typed")
+            app_type(mut a, "\ns")
+            assert app_shows(mut a, "Half typed (0)") && app_shows(mut a, "Late")
+        }
+    }
+}
+
+test "an open task view follows changes and closes when the task is deleted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Before"))?
+            let a = App.open("")
+            app_type(mut a, "\n")
+            let _ = api.TrackerApi.edit_task(task.id, core.TaskEdit { version: 1, summary: "After", description: "" })?
+            a.on_message(.Changed)
+            assert app_drawn(mut a).row(0) == " After"
+            api.TrackerApi.delete_task(task.id)?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "Todo (0)") && app_shows(mut a, "\"After\" was deleted")
+        }
+    }
+}
+
+test "r reloads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            let _ = api.TrackerApi.create_task(app_test_draft("New"))?
+            assert app_type(mut a, "r") == .Redraw
+            assert app_shows(mut a, "> New")
+        }
+    }
+}
+
+test "the board opens without storage and keeps typed text" {
+    provide { std.sys.Host, AppBrokenTracker } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let a = App.open("API :8080")
+        assert app_shows(mut a, "The disk is on fire")
+        app_type(mut a, "r")
+        assert app_shows(mut a, "The disk is on fire")
+        app_type(mut a, ":board\n")
+        assert !app_shows(mut a, "Board setup") && app_shows(mut a, "The disk is on fire")
+
+        let edit = app_begin_edit(mut a, "o")
+        let file = app_edited_file(dir, "edit.md")?
+        a.finish_edit(edit, app_test_edited("Mine", file))
+        assert std.sys.Fs.exists(file)?
+        let words = app_words(mut a)
+        assert words.contains("The disk is on fire") && words.contains(file)
+    }
+}
+
+test "every error has a readable message" {
+    assert error_text(.NotFound) == "The task was deleted elsewhere"
+    assert error_text(.Conflict) == "It was changed elsewhere"
+    assert error_text(.ColumnInUse("Todo")) == "\"Todo\" still has tasks"
+    assert error_text(.MoveRefused("Todo can't move to Done")) == "Todo can't move to Done"
+    assert error_text(.Invalid("The summary can't be empty")) == "The summary can't be empty"
+    assert error_text(.Unavailable("Can't use the task database")) == "Can't use the task database"
+}
+
+test "q quits from the board and Ctrl-C is left to the terminal loop on every screen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(app_test_draft("Task"))?
+            let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            for keys in ["", ":", "dd", "\n", ":board\n", ":board\no", ":board\noX\nq"] {
+                let a = App.open("")
+                app_type(mut a, keys)
+                assert a.on_key(ctrl_c) == .None
+                assert a.take_edit() is .None
+            }
+            let a = App.open("")
+            assert app_type(mut a, "q") == .Quit
+            assert a.take_edit() is .None
+        }
+    }
+}
+
+test "only a changed answer counts as new" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let seen = AppSeen.new()
+            assert seen.is_new(try app_read())
+            assert !seen.is_new(try app_read())
+            let _ = api.TrackerApi.create_task(app_test_draft("New"))?
+            assert seen.is_new(try app_read())
+            assert !seen.is_new(try app_read())
+            assert seen.is_new(.Err(.Unavailable("gone")))
+            assert !seen.is_new(.Err(.Unavailable("gone")))
+            assert seen.is_new(try app_read())
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "the watcher announces changes until it is cancelled" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<AppMsg>(1)
+        defer std.sync.Channel.release(inbox)
+        provide { store.Sqlite(path) } {
+            let waker = wake.waker()
+            scope {
+                let watcher = fork { app_watch(inbox, waker) }
+                defer std.tasks.Task.cancel(move watcher)
+                let _ = inbox.recv()?
+                let _ = api.TrackerApi.create_task(app_test_draft("New"))?
+                let _ = inbox.recv()?
+            }
+        }
+    }
+}

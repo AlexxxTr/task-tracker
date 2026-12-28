@@ -1,0 +1,94 @@
+namespace task_tracker
+
+@derive(Copy, Eq, Show)
+enum Mode { BoardAndApi, BoardOnly, ApiOnly }
+
+@derive(Eq, Show)
+struct Options {
+    mode: Mode,
+    port: u16,
+    db: Option<str>, // `.None` means the default path
+}
+
+/// What the arguments ask for: `Exit` when they are wrong or only ask for help.
+@derive(Eq, Show)
+enum Start { Run { options: Options }, Exit { code: u8 } }
+
+priv struct BadArgs { reason: str }
+
+priv const USAGE: str = "Usage: tracker [board | serve] [--port PORT] [--db FILE]
+
+  tracker          open the board and serve the API
+  tracker board    open the board only
+  tracker serve    serve the API only, until Ctrl-C
+
+  --port PORT      port of the API on 127.0.0.1 (default 8080)
+  --db FILE        task database (default $$XDG_DATA_HOME/tracker/tracker.db,
+                   else ~/.local/share/tracker/tracker.db)
+  -h, --help       show this help
+"
+
+/// Reads the arguments after the program's name. Prints the help, or what is wrong with them.
+fn read_args(words: Vec<str>) -> Start needs { std.sys.Stdio } {
+    if words.contains("--help") || words.contains("-h") {
+        return .Exit(if (try std.sys.Stdio.write_out(std.bytes.of_str(USAGE))) is .Ok(_) { 0 } else { 1 })
+    }
+    try { .Run(parse_options(words)?) } catch {
+        BadArgs { reason } => {
+            std.sys.Stdio.eprintln("tracker: $reason\n\n${USAGE.trim()}")
+            .Exit(2)
+        },
+    }
+}
+
+priv fn parse_options(words: Vec<str>) -> Options fails { BadArgs } {
+    let options = Options { mode: .BoardAndApi, port: 8080, db: .None }
+    let at = 0u64
+    while at < words.len() {
+        let (name, attached) = split_option(words[at])
+        at += 1
+        if name == "--port" || name == "--db" {
+            let next = words.get_cloned(at) ?? ""
+            if attached is .None { at += 1 }
+            let value = attached ?? next
+            if name == "--port" { options.port = parse_port(value)? } else { options.db = .Some(parse_db(value)?) }
+        } else if name == "board" && options.mode == .BoardAndApi {
+            options.mode = .BoardOnly
+        } else if name == "serve" && options.mode == .BoardAndApi {
+            options.mode = .ApiOnly
+        } else {
+            fail BadArgs { reason: "unknown argument \"${terminal.sanitize(name)}\"" }
+        }
+    }
+    options
+}
+
+/// Splits `--name=value`; any other word is a name without a value.
+priv fn split_option(word: str) -> (str, Option<str>) {
+    if word.starts_with("--") {
+        if (try word.find("=")) is .Ok(at) { return (word[0..at].clone(), .Some(word[at + 1..word.len()].clone())) }
+    }
+    (word.clone(), .None)
+}
+
+priv fn parse_port(text: str) -> u16 fails { BadArgs } {
+    let port = std.num.parse_u64(text) ?? 0
+    if port < 1 || port > 65535 { fail BadArgs { reason: "--port needs a number from 1 to 65535" } }
+    port.to_u16()
+}
+
+priv fn parse_db(path: str) -> str fails { BadArgs } {
+    if path.is_empty() { fail BadArgs { reason: "--db needs a file path" } }
+    path.clone()
+}
+
+/// `$XDG_DATA_HOME/tracker/tracker.db`, else the same under `~/.local/share`. A relative
+/// `XDG_DATA_HOME` doesn't count, as its specification says.
+fn default_db_path(xdg_data_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_data_home is .Some(folder) {
+        if std.path.is_abs(folder) { return .Some(std.path.join(folder, "tracker/tracker.db")) }
+    }
+    let .Some(folder) = home else { return .None }
+    if folder.is_empty() { return .None }
+    .Some(std.path.join(folder, ".local/share/tracker/tracker.db"))
+}
