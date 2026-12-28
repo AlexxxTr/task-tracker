@@ -87,6 +87,7 @@ pub layer Sqlite(path: str): api.TrackerApi needs { std.sys.Fs, std.sys.Clock, s
             let tasks = query(mut db, "SELECT id FROM tasks WHERE column_id = ? LIMIT 1", [text(column.id)])?
             if !tasks.is_empty() { fail api.Error.ColumnInUse { name: column.name.clone() } }
         }
+        if board.version >= MAX_VERSION { fail at_max_version("The board") }
         let next = core.Board { version: board.version + 1, columns: edit.columns.clone() }
         let _ = change(mut db, "UPDATE board SET version = ?, columns = ?", [int(next.version), json(next.columns)])?
         commit(mut db)?
@@ -96,6 +97,7 @@ pub layer Sqlite(path: str): api.TrackerApi needs { std.sys.Fs, std.sys.Clock, s
 
 priv const TASK_BY_ID: str = "SELECT * FROM tasks WHERE id = ?"
 priv const BOARD: str = "SELECT version, columns FROM board"
+priv const MAX_VERSION: u64 = 9_223_372_036_854_775_807 // the largest number SQLite can store
 priv const LOCK_WAIT_NS: u64 = 2_000_000_000
 priv const MAX_NAP_MS: i64 = 25
 
@@ -112,6 +114,7 @@ priv fn timestamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std
 
 /// Saves `task` as its next version.
 priv fn update_task(mut db: bsqlite.Database, mut task: core.Task) needs { std.sys.Fs, std.sys.Clock } fails { api.Error } {
+    if task.version >= MAX_VERSION { fail at_max_version("Task ${task.id}") }
     task.version += 1
     task.updated_at = timestamp()
     let _ = change(mut db, "UPDATE tasks SET summary = ?, description = ?, column_id = ?, version = ?, updated_at = ? WHERE id = ?", [
@@ -182,7 +185,7 @@ priv fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { api.Err
 priv fn commit(mut db: bsqlite.Database) needs { std.sys.Fs } fails { api.Error } {
     try { let _ = db.exec("COMMIT")? } catch {
         e => fail api.Error.Unavailable {
-            reason: "Saving failed, so the change may or may not be kept: ${bsqlite.error_text(e)}",
+            reason: "Saving failed, so the change may or may not be kept: ${problem(e)}",
         }
     }
 }
@@ -196,10 +199,20 @@ priv fn change(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -
 }
 
 priv fn unavailable(e: bsqlite.Error) -> api.Error {
-    .Unavailable { reason: "Can't use the task database: ${bsqlite.error_text(e)}" }
+    .Unavailable { reason: "Can't use the task database: ${problem(e)}" }
 }
 
-priv fn damaged() -> api.Error { .Unavailable { reason: "The task database has damaged data" } }
+/// What went wrong, without a slash: the API hides reasons that could hold a file path.
+priv fn problem(e: bsqlite.Error) -> str {
+    if e is .Io { "reading or writing failed; check that its folder exists and is writable" } else { bsqlite.error_text(e) }
+}
+
+priv fn at_max_version(what: str) -> api.Error {
+    .Unavailable { reason: "$what can't change any more: its version is at the maximum" }
+}
+
+/// `place` is "task <id>" or "the board".
+priv fn damaged(place: str) -> api.Error { .Unavailable { reason: "The task database has damaged data in $place" } }
 
 priv fn text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
 
@@ -214,36 +227,39 @@ priv fn first_task(found: bsqlite.RowSet) -> core.Task fails { api.Error } {
 }
 
 priv fn task_from(row: bsqlite.OutRow) -> core.Task fails { api.Error } {
+    let id = number_at(row, 0, "a task without a valid id")?
+    let place = "task $id"
     core.Task {
-        id: number_at(row, 0)?,
-        summary: text_at(row, 1)?,
-        description: text_at(row, 2)?,
-        column: text_at(row, 3)?,
-        version: number_at(row, 4)?,
-        created_at: text_at(row, 5)?,
-        updated_at: text_at(row, 6)?,
+        id,
+        summary: text_at(row, 1, place)?,
+        description: text_at(row, 2, place)?,
+        column: text_at(row, 3, place)?,
+        version: number_at(row, 4, place)?,
+        created_at: text_at(row, 5, place)?,
+        updated_at: text_at(row, 6, place)?,
     }
 }
 
 priv fn board_from(found: bsqlite.RowSet) -> core.Board fails { api.Error } {
-    let .Some(row) = found.get(0) else { fail damaged() }
-    let columns = try { std.json.decode<Vec<core.Column>>(text_at(row, 1)?)? } catch {
-        std.json.Bad { .. } => fail damaged()
+    let place = "the board"
+    let .Some(row) = found.get(0) else { fail damaged(place) }
+    let columns = try { std.json.decode<Vec<core.Column>>(text_at(row, 1, place)?)? } catch {
+        std.json.Bad { .. } => fail damaged(place)
         _ => ?
     }
-    if (try core.validate_columns(columns)) is .Err(_) { fail damaged() }
-    core.Board { version: number_at(row, 0)?, columns }
+    if (try core.validate_columns(columns)) is .Err(_) { fail damaged(place) }
+    core.Board { version: number_at(row, 0, place)?, columns }
 }
 
-priv fn number_at(row: bsqlite.OutRow, index: u64) -> u64 fails { api.Error } {
-    let .Some(cell) = row.vals.get_view(index) else { fail damaged() }
-    let .Some(value) = cell.as_i64() else { fail damaged() }
-    if value < 0 { fail damaged() }
+priv fn number_at(row: bsqlite.OutRow, index: u64, place: str) -> u64 fails { api.Error } {
+    let .Some(cell) = row.vals.get_view(index) else { fail damaged(place) }
+    let .Some(value) = cell.as_i64() else { fail damaged(place) }
+    if value < 0 { fail damaged(place) }
     value.to_u64()
 }
 
-priv fn text_at(row: bsqlite.OutRow, index: u64) -> str fails { api.Error } {
-    let .Some(cell) = row.vals.get_view(index) else { fail damaged() }
-    let .Some(value) = cell.as_str() else { fail damaged() }
+priv fn text_at(row: bsqlite.OutRow, index: u64, place: str) -> str fails { api.Error } {
+    let .Some(cell) = row.vals.get_view(index) else { fail damaged(place) }
+    let .Some(value) = cell.as_str() else { fail damaged(place) }
     value
 }

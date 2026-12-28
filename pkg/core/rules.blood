@@ -66,6 +66,21 @@ priv fn column_name(board: Board, id: str) -> str fails { MoveRefused } {
     fail MoveRefused { reason: "There is no column $id" }
 }
 
-priv fn is_blank(text: str) -> bool { text.trim().is_empty() }
+/// Whether `text` shows nothing: only Unicode white space and characters without any width.
+priv fn is_blank(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) && !has_no_width(c) { return false }
+    }
+    true
+}
 
-priv fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+/// Zero-width space, non-joiner and joiner, word joiner, and byte order mark.
+priv fn has_no_width(c: u32) -> bool { (c >= 0x200b && c <= 0x200d) || c == 0x2060 || c == 0xfeff }
+
+/// Looks for a line feed, a carriage return and the Unicode next line, line and paragraph separators.
+priv fn has_line_break(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if c == 0x0a || c == 0x0d || c == 0x85 || c == 0x2028 || c == 0x2029 { return true }
+    }
+    false
+}
