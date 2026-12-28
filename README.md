@@ -79,7 +79,7 @@ On the board:
 
 The editor is `$VISUAL`, else `$EDITOR`, else `vi`. The first line is the summary, and everything
 below it is the description, which may use Markdown. Close the editor without changes, or with an
-empty file, to change nothing; the board then says `Nothing changed.`
+empty file, to change nothing; the tracker then says `Nothing changed.`
 
 An editor that opens its own window may return at once, before you have written anything. The tracker
 then sees no change. Such an editor needs an option that makes it wait, for example:
