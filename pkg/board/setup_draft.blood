@@ -4,15 +4,27 @@ namespace board
 /// positions outside the list are ignored.
 struct SetupDraft {
     columns: Vec<core.Column>,
+    original_ids: Vec<str>, // never given to a new column, which would take over the old one's identity
 }
 
 fn SetupDraft.new(columns: Vec<core.Column>) -> SetupDraft {
-    SetupDraft { columns: columns.clone() }
+    SetupDraft { columns: columns.clone(), original_ids: columns.map { column => column.id.clone() } }
+}
+
+/// The columns' names, cleaned, with their number before a name that occurs more than once.
+fn SetupDraft.labels(d: SetupDraft) -> Vec<str> {
+    let names = d.columns.map { column => setup_clean(column.name) }
+    let labels: Vec<str> = []
+    for i in 0..names.len() {
+        let same = names.filter { name => name == names[i] }.len()
+        labels.push(if same > 1 { "${i + 1} ${names[i]}" } else { names[i].clone() })
+    }
+    labels
 }
 
 fn SetupDraft.add(mut d: SetupDraft, at: u64, name: str) fails { core.Invalid } {
     let clean = setup_checked_name(name)?
-    let id = setup_free_id(d.columns, clean)
+    let id = setup_free_id(d, clean)
     let column = core.Column { id, name: clean, next: [] }
     d.columns.insert(std.num.min(at, d.columns.len()), move column) ?? ()
 }
@@ -42,7 +54,7 @@ fn SetupDraft.remove(mut d: SetupDraft, at: u64, tasks: u64) fails { core.Invali
     if at >= d.columns.len() { return }
     if d.columns.len() == 1 { fail core.Invalid { reason: "A board needs at least one column." } }
     if tasks > 0 {
-        let name = ui.tokens.fit(setup_clean(d.columns[at].name), 30, .Right)
+        let name = ui.tokens.fit(d.labels()[at], 30, .Right)
         let advice = if tasks == 1 { "1 task. Move or delete it first." } else { "$tasks tasks. Move or delete them first." }
         fail core.Invalid { reason: "\"$name\" has $advice" }
     }
@@ -84,11 +96,11 @@ priv fn setup_checked_name(name: str) -> str fails { core.Invalid } {
     fail core.Invalid { reason: "A column name can't be empty." }
 }
 
-priv fn setup_free_id(columns: Vec<core.Column>, name: str) -> str {
+priv fn setup_free_id(d: SetupDraft, name: str) -> str {
     let base = setup_slug(name)
     let id = base.clone()
     let number = 2u64
-    while (columns.any { column => column.id == id }) {
+    while d.original_ids.contains(id) || (d.columns.any { column => column.id == id }) {
         id = "$base-$number"
         number += 1
     }

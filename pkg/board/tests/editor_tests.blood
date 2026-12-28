@@ -198,6 +198,19 @@ test "a temporary folder that can't be written to is reported" {
     }
 }
 
+test "SIGINT is handled as before after an editor that is missing or fails" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+        defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, original) }
+        for command in ["/no/such/editor", "/bin/sh -c 'exit 3'"] {
+            assert editor_run_command(dir.path(), command)? is .Failed { .. }
+            assert std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL) == std.os.SIG_DFL
+        }
+    }
+}
+
 test "Ctrl-C while the editor is open doesn't end the caller" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("editor")?

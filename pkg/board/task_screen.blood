@@ -15,7 +15,7 @@ pub fn TaskScreen.new(task: core.Task) -> TaskScreen {
 }
 
 pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
-    if !board_is_press(ev) { return .None }
+    if !board_is_press(ev) || (board_is_repeat(ev) && !board_is_any_key(ev, "jkG")) { return .None }
     if s.pending_g {
         s.pending_g = false
         if !board_key_is(ev, 'g') { return .None }

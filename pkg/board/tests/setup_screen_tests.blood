@@ -204,11 +204,86 @@ test "dd removes the selected column" {
     assert setup_shows(s, " > 3 Review")
 }
 
-test "d followed by another key does nothing" {
+test "one d says how to remove, and any other key then does its normal job" {
     let s = setup_screen()
-    let _ = setup_type(mut s, "djd")
+    assert setup_type(mut s, "d") == .Redraw
+    assert setup_shows(s, "Press d again to remove")
+    assert setup_type(mut s, "j") == .Redraw
+    assert !setup_shows(s, "Press d again")
+    assert setup_shows(s, " > 2 Doing")
+    let _ = setup_type(mut s, "d")
+    assert setup_type(mut s, "x") == .Redraw
+    assert !setup_shows(s, "Press d again")
+    let _ = setup_type(mut s, "d")
     assert setup_column_names(s) == "Todo|Doing|Review|Done"
-    assert setup_shows(s, " > 1 Todo")
+    assert setup_type(mut s, "q") == .Leave
+}
+
+test "modifier keys alone change nothing in the setup" {
+    let s = setup_screen()
+    for code in [57441u32, 57442, 57443, 57444, 57447, 57448, 57449, 57450] {
+        s.set_message("Hello")
+        assert setup_key(mut s, code, terminal.MOD_SHIFT) == .None
+        assert setup_shows(s, "Hello")
+        let _ = setup_type(mut s, "d")
+        assert setup_key(mut s, code) == .None
+        assert setup_shows(s, "Press d again to remove")
+        let _ = setup_type(mut s, "oA")
+        assert setup_key(mut s, code) == .None
+        assert setup_shows(s, "New column: A")
+        let _ = setup_key(mut s, terminal.KEY_ESCAPE)
+    }
+}
+
+test "columns with the same name show their number" {
+    let s = SetupScreen.new(core.Board { version: 1, columns: [
+        setup_column("a", "QA", ["b"]),
+        setup_column("b", "QA", ["c"]),
+        setup_column("c", "Done", []),
+    ] }, [setup_task(1, "b")])
+    let app = setup_drawn(s, 80, 24)
+    assert app.row(1).contains("From \"1 QA\", tasks can move to")
+    assert app.row(2).ends_with("[x] 2 QA")
+    assert app.row(3).ends_with("[ ] Done")
+    assert app.contains("1 QA → 2 QA    2 QA → Done")
+    let _ = setup_type(mut s, "jdd")
+    assert setup_shows(s, "\"2 QA\" has 1 task.")
+    let _ = setup_type(mut s, "\t  ")
+    let _ = setup_type(mut s, "\tko")
+    let _ = setup_type(mut s, "QA")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_shows(s, "2 QA: tasks can't enter, tasks can't leave")
+}
+
+test "the name field keeps a short label on a narrow screen" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "oAB")
+    assert setup_drawn(s, 20, 6).contains("New: AB")
+    assert setup_drawn(s, 12, 6).contains("New: AB")
+    let _ = setup_key(mut s, terminal.KEY_ESCAPE)
+    let _ = setup_type(mut s, "r")
+    assert setup_drawn(s, 20, 6).contains("Name: Todo")
+    assert setup_drawn(s, 12, 6).contains("Name: Todo")
+}
+
+test "pasted text goes into the open name field as one clean line" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "oA")
+    s.set_message("Storage is busy")
+    assert s.paste("\u{1b}[31mB\r\nC\rD\nE\u{202e}") == .Redraw
+    assert !setup_shows(s, "Storage is busy")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "Todo|AB C D E|Doing|Review|Done"
+}
+
+test "pasted text does nothing outside the name field" {
+    let s = setup_screen()
+    s.set_message("Hello")
+    assert s.paste("dd") == .None
+    assert setup_shows(s, "Hello")
+    let _ = setup_type(mut s, "Jq")
+    assert s.paste("y") == .None
+    assert setup_shows(s, "Discard changes? y/n")
 }
 
 test "releasing a key does nothing, also between two d presses" {
@@ -226,8 +301,33 @@ test "holding a key repeats movement but not changes" {
     let _ = setup_key(mut s, 'j', 0, terminal.KEY_REPEAT)
     assert setup_shows(s, " > 2 Doing")
     let _ = setup_key(mut s, 'd')
-    let _ = setup_key(mut s, 'd', 0, terminal.KEY_REPEAT)
+    assert setup_key(mut s, 'd', 0, terminal.KEY_REPEAT) == .None
+    assert setup_shows(s, "Press d again to remove")
     assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    let _ = setup_type(mut s, "J")
+    s.set_message("Hello")
+    let commands: Vec<u32> = ['J', 'K', 's', 'q', 'o', 'r', ' ', terminal.KEY_TAB]
+    for code in commands {
+        assert setup_key(mut s, code, 0, terminal.KEY_REPEAT) == .None
+    }
+    assert setup_column_names(s) == "Todo|Review|Doing|Done"
+    assert setup_shows(s, "Hello")
+}
+
+test "holding a key types in the name field but doesn't accept, cancel or answer" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "o")
+    let _ = setup_key(mut s, 'o', 0, terminal.KEY_REPEAT)
+    let _ = setup_type(mut s, "a")
+    let _ = setup_key(mut s, 'a', 0, terminal.KEY_REPEAT)
+    assert setup_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT) == .None
+    assert setup_key(mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_REPEAT) == .None
+    assert setup_shows(s, "New column: aa")
+    let _ = setup_key(mut s, terminal.KEY_ENTER)
+    assert setup_column_names(s) == "Todo|aa|Doing|Review|Done"
+    let _ = setup_type(mut s, "q")
+    assert setup_key(mut s, 'y', 0, terminal.KEY_REPEAT) == .None
+    assert setup_shows(s, "Discard changes? y/n")
 }
 
 test "a column with tasks stays, and the screen says why" {
