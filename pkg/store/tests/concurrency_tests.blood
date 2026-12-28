@@ -1,0 +1,176 @@
+namespace store
+
+fn create_many(path: str, count: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { Sqlite(path) } {
+        let made: u64 = 0
+        for n in 0..count {
+            let result = try api.TrackerApi.create_task(core.TaskDraft { summary: "Task $n", description: "" })
+            if result is .Ok { made += 1 }
+        }
+        made
+    }
+}
+
+/// How many of `count` reads of both the board and the tasks succeeded.
+fn read_many(path: str, count: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { Sqlite(path) } {
+        let read: u64 = 0
+        for _ in 0..count {
+            if (try api.TrackerApi.get_board()) is .Ok && (try api.TrackerApi.list_tasks()) is .Ok { read += 1 }
+        }
+        read
+    }
+}
+
+fn integrity(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("PRAGMA integrity_check")?
+    let .Some(cell) = rows.cell(0, 0) else { return "no answer" }
+    cell.as_str() ?? "no text"
+}
+
+/// Sets `locked` once it holds the write lock, and keeps the lock for `hold`.
+fn hold_lock(path: str, locked: std.sync.Atomic<bool>, hold: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    locked.store(true, .Release)
+    std.sys.Clock.sleep(hold)
+    let _ = db.exec("ROLLBACK")?
+}
+
+fn wait_for(locked: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    for _ in 0..2000 {
+        if locked.load(.Acquire) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "two stores creating in parallel lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        scope {
+            let a = fork { create_many(path, 50) }
+            let b = fork { create_many(path, 50) }
+            let c = fork { read_many(path, 50) }
+            assert a.join_ok() == 50
+            assert b.join_ok() == 50
+            assert c.join_ok() == 50
+        }
+        provide { Sqlite(path) } {
+            let ids: Set<u64> = Set.new<u64>()
+            for task in api.TrackerApi.list_tasks()? { let _ = ids.insert(task.id) }
+            assert ids.len() == 100
+        }
+        assert integrity(path)? == "ok"
+    }
+}
+
+fn try_edit(version: u64, summary: str) -> Result<core.Task, api.Error> needs { api.TrackerApi } {
+    try api.TrackerApi.edit_task(1, core.TaskEdit { version, summary: summary.clone(), description: "" })
+}
+
+test "one store serves two tasks, and only one edit from the same version wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        provide { Sqlite(path) } {
+            let _ = api.TrackerApi.create_task(core.TaskDraft { summary: "Start", description: "" })?
+            for version in 1..=10u64 {
+                scope {
+                    let a = fork { try_edit(version, "left") }
+                    let b = fork { try_edit(version, "right") }
+                    let left = a.join_ok()
+                    let right = b.join_ok()
+                    assert left.is_ok() != right.is_ok()
+                    assert left == .Err(api.Error.Conflict) || right == .Err(api.Error.Conflict)
+                }
+            }
+            assert api.TrackerApi.get_task(1)?.version == 11
+        }
+    }
+}
+
+test "preparing the same new file in parallel works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        for round in 0..10u64 {
+            let path = dir.join("$round/tracker.db")?
+            let ready = std.tasks.par_map([1u64, 2, 3, 4], { _ => (try prepare(path)) == .Ok(()) })
+            assert !ready.contains(false)
+            provide { Sqlite(path) } { assert api.TrackerApi.get_board()? == core.default_board() }
+        }
+    }
+}
+
+test "a write waits for a short lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        let locked = std.sync.Atomic.new(false)
+        scope {
+            let holder = fork { try hold_lock(path, locked, std.time.millis(400)) }
+            wait_for(locked)
+            assert create_many(path, 1) == 1
+            assert holder.join_ok().is_ok()
+        }
+    }
+}
+
+test "a write gives up after two seconds of lock and saves nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        let locked = std.sync.Atomic.new(false)
+        scope {
+            let holder = fork { try hold_lock(path, locked, std.time.millis(3500)) }
+            wait_for(locked)
+            let timer = std.time.Timer.start()
+            let made = create_many(path, 1)
+            let waited = timer.elapsed_ms()
+            let read = read_many(path, 1)
+            assert holder.join_ok().is_ok()
+            assert made == 0
+            assert waited >= 1900 && waited < 3000
+            assert read == 1
+        }
+        provide { Sqlite(path) } { assert api.TrackerApi.list_tasks()?.is_empty() }
+    }
+}
+
+/// The machine's files, except that data never reaches the disk for certain.
+priv layer FailingSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "", kind: .Other { code: 5 } }
+    }
+    ..
+}
+
+test "a failed commit is reported and not tried again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-store")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        prepare(path)?
+        provide { FailingSync, Sqlite(path) } {
+            let failed = try api.TrackerApi.create_task(core.TaskDraft { summary: "Once", description: "" })
+            assert failed is .Err(.Unavailable { reason }) && reason.starts_with("Saving failed")
+        }
+        provide { Sqlite(path) } {
+            assert api.TrackerApi.list_tasks()?.len() <= 1
+            let _ = api.TrackerApi.create_task(core.TaskDraft { summary: "Next", description: "" })?
+        }
+        assert integrity(path)? == "ok"
+    }
+}

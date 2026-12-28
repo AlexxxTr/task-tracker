@@ -1,1 +1,249 @@
 namespace store
+
+/// Tasks and board in the SQLite file at `path`, which `prepare` must have set up.
+/// Every call opens its own connection, so calls may run at the same time.
+pub layer Sqlite(path: str): api.TrackerApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn list_tasks() -> Vec<core.Task> fails { api.Error } {
+        let found = read(path, "SELECT * FROM tasks ORDER BY id", [])?
+        let tasks: Vec<core.Task> = Vec.with_capacity(found.len())
+        for row in found.rows { tasks.push(task_from(row)?) }
+        tasks
+    }
+
+    fn get_task(id: u64) -> core.Task fails { api.Error } {
+        first_task(read(path, TASK_BY_ID, [int(id)])?)?
+    }
+
+    fn create_task(draft: core.TaskDraft) -> core.Task fails { api.Error } {
+        check_summary(draft.summary)?
+        let db = begin_write(path)?
+        defer bsqlite.Database.close(move db)
+        let board = board_from(query(mut db, BOARD, [])?)?
+        let now = timestamp()
+        let task = core.Task {
+            id: 0,
+            summary: draft.summary.clone(),
+            description: draft.description.clone(),
+            column: board.columns[0].id.clone(),
+            version: 1,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+        let _ = change(mut db, "INSERT INTO tasks (summary, description, column_id, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", [
+            text(task.summary), text(task.description), text(task.column),
+            int(task.version), text(task.created_at), text(task.updated_at),
+        ])?
+        task.id = db.last_insert_rowid().to_u64()
+        commit(mut db)?
+        task
+    }
+
+    fn edit_task(id: u64, edit: core.TaskEdit) -> core.Task fails { api.Error } {
+        check_summary(edit.summary)?
+        let db = begin_write(path)?
+        defer bsqlite.Database.close(move db)
+        let task = first_task(query(mut db, TASK_BY_ID, [int(id)])?)?
+        if task.version != edit.version { fail api.Error.Conflict }
+        task.summary = edit.summary.clone()
+        task.description = edit.description.clone()
+        update_task(mut db, mut task)?
+        commit(mut db)?
+        task
+    }
+
+    fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { api.Error } {
+        let db = begin_write(path)?
+        defer bsqlite.Database.close(move db)
+        let task = first_task(query(mut db, TASK_BY_ID, [int(id)])?)?
+        let board = board_from(query(mut db, BOARD, [])?)?
+        try { core.check_move(board, task.column, target.column)? } catch {
+            core.MoveRefused { reason } => fail api.Error.MoveRefused { reason }
+        }
+        task.column = target.column.clone()
+        update_task(mut db, mut task)?
+        commit(mut db)?
+        task
+    }
+
+    fn delete_task(id: u64) fails { api.Error } {
+        let db = begin_write(path)?
+        defer bsqlite.Database.close(move db)
+        if change(mut db, "DELETE FROM tasks WHERE id = ?", [int(id)])? == 0 { fail api.Error.NotFound }
+        commit(mut db)?
+    }
+
+    fn get_board() -> core.Board fails { api.Error } { board_from(read(path, BOARD, [])?)? }
+
+    fn replace_board(edit: core.BoardEdit) -> core.Board fails { api.Error } {
+        try { core.validate_columns(edit.columns)? } catch {
+            core.Invalid { reason } => fail api.Error.Invalid { reason }
+        }
+        let db = begin_write(path)?
+        defer bsqlite.Database.close(move db)
+        let board = board_from(query(mut db, BOARD, [])?)?
+        if board.version != edit.version { fail api.Error.Conflict }
+        for column in board.columns {
+            if has_column(edit.columns, column.id) { continue }
+            let tasks = query(mut db, "SELECT id FROM tasks WHERE column_id = ? LIMIT 1", [text(column.id)])?
+            if !tasks.is_empty() { fail api.Error.ColumnInUse { name: column.name.clone() } }
+        }
+        let next = core.Board { version: board.version + 1, columns: edit.columns.clone() }
+        let _ = change(mut db, "UPDATE board SET version = ?, columns = ?", [int(next.version), json(next.columns)])?
+        commit(mut db)?
+        next
+    }
+}
+
+priv const TASK_BY_ID: str = "SELECT * FROM tasks WHERE id = ?"
+priv const BOARD: str = "SELECT version, columns FROM board"
+priv const LOCK_WAIT_NS: u64 = 2_000_000_000
+priv const MAX_NAP_MS: i64 = 25
+
+priv fn check_summary(summary: str) fails { api.Error } {
+    try { core.validate_summary(summary)? } catch { core.Invalid { reason } => fail api.Error.Invalid { reason } }
+}
+
+priv fn has_column(columns: Vec<core.Column>, id: str) -> bool {
+    for column in columns { if column.id == id { return true } }
+    false
+}
+
+priv fn timestamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// Saves `task` as its next version.
+priv fn update_task(mut db: bsqlite.Database, mut task: core.Task) needs { std.sys.Fs, std.sys.Clock } fails { api.Error } {
+    task.version += 1
+    task.updated_at = timestamp()
+    let _ = change(mut db, "UPDATE tasks SET summary = ?, description = ?, column_id = ?, version = ?, updated_at = ? WHERE id = ?", [
+        text(task.summary), text(task.description), text(task.column),
+        int(task.version), text(task.updated_at), int(task.id),
+    ])?
+}
+
+/// Opens a connection that holds the write lock. Without `commit`, closing it undoes its changes.
+priv fn begin_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    open_with(path, "BEGIN IMMEDIATE")?
+}
+
+/// Opens a connection and runs `sql` on it, retrying both while the database is locked.
+/// Only locking is retried: nothing after this is, so no change can be saved twice.
+priv fn open_with(path: str, sql: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    let key = hash_key()?
+    let deadline = std.sys.Clock.now() + LOCK_WAIT_NS
+    loop (nap: i64 = 1) {
+        match move (try try_open_with(path, sql, key)) {
+            .Ok(db) => break db,
+            .Err(e) => wait_for_lock(e, deadline, nap)?,
+        }
+        continue(std.num.min(nap * 2, MAX_NAP_MS))
+    }
+}
+
+priv fn try_open_with(path: str, sql: str, key: std.crypto.SipKey) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_with_key(path, key)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+    db
+}
+
+/// Runs one query on its own read-only connection, retrying while the database is locked.
+priv fn read(path: str, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { api.Error } {
+    let key = hash_key()?
+    let deadline = std.sys.Clock.now() + LOCK_WAIT_NS
+    loop (nap: i64 = 1) {
+        match move (try try_read(path, sql, values, key)) {
+            .Ok(found) => break found,
+            .Err(e) => wait_for_lock(e, deadline, nap)?,
+        }
+        continue(std.num.min(nap * 2, MAX_NAP_MS))
+    }
+}
+
+priv fn try_read(path: str, sql: str, values: [bsqlite.OwnedVal], key: std.crypto.SipKey) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_with_key(path, key)?
+    defer bsqlite.Database.close(move db)
+    db.query_params(sql, values)?
+}
+
+/// Sleeps before the next try, or fails when `e` isn't a lock or the time is up.
+priv fn wait_for_lock(e: bsqlite.Error, deadline: u64, nap: i64) needs { std.sys.Clock } fails { api.Error } {
+    if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail unavailable(e) }
+    std.sys.Clock.sleep(std.time.millis(nap))
+}
+
+/// A random key keeps crafted text from slowing down SQLite's hash tables.
+priv fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { api.Error } {
+    try { std.crypto.SipKey.random()? } catch { _ => fail api.Error.Unavailable { reason: "No random numbers available" } }
+}
+
+priv fn commit(mut db: bsqlite.Database) needs { std.sys.Fs } fails { api.Error } {
+    try { let _ = db.exec("COMMIT")? } catch {
+        e => fail api.Error.Unavailable {
+            reason: "Saving failed, so the change may or may not be kept: ${bsqlite.error_text(e)}",
+        }
+    }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { api.Error } {
+    try { db.query_params(sql, values)? } catch { e => fail unavailable(e) }
+}
+
+priv fn change(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { api.Error } {
+    try { db.exec_params(sql, values)? } catch { e => fail unavailable(e) }
+}
+
+priv fn unavailable(e: bsqlite.Error) -> api.Error {
+    .Unavailable { reason: "Can't use the task database: ${bsqlite.error_text(e)}" }
+}
+
+priv fn damaged() -> api.Error { .Unavailable { reason: "The task database has damaged data" } }
+
+priv fn text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+
+/// Ids above the SQLite maximum turn negative, which no row has.
+priv fn int(value: u64) -> bsqlite.OwnedVal { .Int(value.to_i64()) }
+
+priv fn json(columns: Vec<core.Column>) -> bsqlite.OwnedVal { text(std.json.encode(columns)) }
+
+priv fn first_task(found: bsqlite.RowSet) -> core.Task fails { api.Error } {
+    let .Some(row) = found.get(0) else { fail api.Error.NotFound }
+    task_from(row)?
+}
+
+priv fn task_from(row: bsqlite.OutRow) -> core.Task fails { api.Error } {
+    core.Task {
+        id: number_at(row, 0)?,
+        summary: text_at(row, 1)?,
+        description: text_at(row, 2)?,
+        column: text_at(row, 3)?,
+        version: number_at(row, 4)?,
+        created_at: text_at(row, 5)?,
+        updated_at: text_at(row, 6)?,
+    }
+}
+
+priv fn board_from(found: bsqlite.RowSet) -> core.Board fails { api.Error } {
+    let .Some(row) = found.get(0) else { fail damaged() }
+    let columns = try { std.json.decode<Vec<core.Column>>(text_at(row, 1)?)? } catch {
+        std.json.Bad { .. } => fail damaged()
+        _ => ?
+    }
+    if (try core.validate_columns(columns)) is .Err(_) { fail damaged() }
+    core.Board { version: number_at(row, 0)?, columns }
+}
+
+priv fn number_at(row: bsqlite.OutRow, index: u64) -> u64 fails { api.Error } {
+    let .Some(cell) = row.vals.get_view(index) else { fail damaged() }
+    let .Some(value) = cell.as_i64() else { fail damaged() }
+    if value < 0 { fail damaged() }
+    value.to_u64()
+}
+
+priv fn text_at(row: bsqlite.OutRow, index: u64) -> str fails { api.Error } {
+    let .Some(cell) = row.vals.get_view(index) else { fail damaged() }
+    let .Some(value) = cell.as_str() else { fail damaged() }
+    value
+}
