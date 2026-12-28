@@ -1,0 +1,409 @@
+namespace board
+
+/// Narrowest column that still shows a few words of a summary.
+priv const BOARD_MIN_COLUMN_WIDTH: u16 = 16
+priv const BOARD_KEY_HINTS: str = "h/l j/k H/L o e Enter"
+
+@derive(Eq, Show)
+pub enum BoardAction {
+    None,
+    Redraw,
+    Quit,
+    Reload,
+    OpenTask { id: u64 },
+    CreateTask,
+    EditTask { id: u64 },
+    MoveTask { id: u64, column: str },
+    DeleteTask { id: u64 },
+    OpenSetup,
+}
+
+priv enum BoardPrompt {
+    Closed,
+    Command { text: str },
+    Delete { id: u64 },
+    Move { id: u64, targets: Vec<core.Column>, at: u64 },
+}
+
+@derive(Copy)
+priv enum BoardSide { Left, Right }
+
+pub struct BoardScreen {
+    priv board: core.Board,
+    priv tasks: Vec<core.Task>,
+    priv column: u64, // index of the selected column
+    priv row: u64, // position of the selected task in that column
+    priv prompt: BoardPrompt,
+    priv message: str,
+    priv pending: u32, // a `g` or `d` waiting for its second key, else 0
+}
+
+pub fn BoardScreen.new(board: core.Board, tasks: Vec<core.Task>) -> BoardScreen {
+    BoardScreen {
+        board: board.clone(), tasks: tasks.clone(), column: 0, row: 0,
+        prompt: .Closed, message: "", pending: 0,
+    }
+}
+
+/// Shows newer data. The selection follows its task, or goes to the nearest one left in the column.
+pub fn BoardScreen.refresh(mut s: BoardScreen, board: core.Board, tasks: Vec<core.Task>) {
+    let old_column = board_column_id(s)
+    let old_ids: Vec<u64> = []
+    for i in board_column_tasks(s, s.column) { old_ids.push(s.tasks[i].id) }
+    let prompt_task: Option<u64> = match s.prompt {
+        .Delete(id) => .Some(id),
+        .Move { id, .. } => .Some(id),
+        _ => .None,
+    }
+    let prompt_summary = if prompt_task is .Some(id) { board_summary(s, id) } else { "" }
+
+    s.board = board.clone()
+    s.tasks = tasks.clone()
+    board_restore_selection(mut s, old_column, old_ids)
+
+    if prompt_task is .Some(id) {
+        if board_task_index(s, id) is .None {
+            s.prompt = .Closed
+            s.message = "\"$prompt_summary\" was deleted"
+        }
+    }
+}
+
+pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
+    let .Some(index) = board_task_index(s, id) else { return }
+    let .Some(column) = board_column_index(s, s.tasks[index].column) else { return }
+    s.column = column
+    let tasks = board_column_tasks(s, column)
+    for row in 0..tasks.len() { if tasks[row] == index { s.row = row } }
+}
+
+/// Shows `text` on the last line until the next key; an open prompt goes first.
+pub fn BoardScreen.set_message(mut s: BoardScreen, text: str) { s.message = text.clone() }
+
+pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction {
+    if !board_is_press(ev) { return .None }
+    let prompt = std.mem.replace(mut s.prompt, BoardPrompt.Closed)
+    match move prompt {
+        .Closed => {
+            let had_message = !s.message.is_empty()
+            s.message = ""
+            let action = board_on_plain_key(mut s, ev)
+            if had_message && action == .None { .Redraw } else { action }
+        },
+        .Command(text) => board_on_command_key(mut s, move text, ev),
+        .Delete(id) => {
+            if board_key_is(ev, 'y') { return .DeleteTask(id) }
+            if board_key_is(ev, 'n') || board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
+            s.prompt = .Delete(id)
+            .None
+        },
+        .Move { id, targets, at } => board_on_picker_key(mut s, id, move targets, at, ev),
+    }
+}
+
+/// Whether `ev` is a key press or repeat for the screens; Ctrl-C belongs to the terminal loop.
+priv fn board_is_press(ev: terminal.Event) -> bool {
+    let .Key { kind, .. } = ev else { return false }
+    kind != terminal.KEY_RELEASE && !tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+}
+
+/// Whether `ev` types `code`. Symbols such as `:` may arrive with or without Shift.
+priv fn board_key_is(ev: terminal.Event, code: u32) -> bool {
+    if tui.matches_chord(tui.chord(code, 0), ev) { return true }
+    let is_letter = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')
+    !is_letter && tui.matches_chord(tui.chord(code, terminal.MOD_SHIFT), ev)
+}
+
+priv fn board_on_plain_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction {
+    let pending = s.pending
+    s.pending = 0
+    let selected = board_selected_id(s)
+    if pending != 0 {
+        if !board_key_is(ev, pending) { return .None }
+        if pending == 'g' {
+            s.row = 0
+            return .Redraw
+        }
+        let .Some(id) = selected else { return .None }
+        s.prompt = .Delete(id)
+        return .Redraw
+    }
+
+    if board_key_is(ev, 'g') { s.pending = 'g'; return .None }
+    if board_key_is(ev, 'd') { s.pending = 'd'; return .None }
+    if board_key_is(ev, 'h') { return board_go_to(mut s, s.column.saturating_sub(1), s.row) }
+    if board_key_is(ev, 'l') { return board_go_to(mut s, s.column + 1, s.row) }
+    if board_key_is(ev, 'j') { return board_go_to(mut s, s.column, s.row + 1) }
+    if board_key_is(ev, 'k') { return board_go_to(mut s, s.column, s.row.saturating_sub(1)) }
+    if board_key_is(ev, 'G') { return board_go_to(mut s, s.column, s.tasks.len()) }
+    if board_key_is(ev, 'o') { return .CreateTask }
+    if board_key_is(ev, 'r') { return .Reload }
+    if board_key_is(ev, 'q') { return .Quit }
+    if board_key_is(ev, ':') { s.prompt = .Command(""); return .Redraw }
+
+    let .Some(id) = selected else { return .None }
+    if board_key_is(ev, 'H') { return board_start_move(mut s, id, .Left) }
+    if board_key_is(ev, 'L') { return board_start_move(mut s, id, .Right) }
+    if board_key_is(ev, 'e') { return .EditTask(id) }
+    if board_key_is(ev, terminal.KEY_ENTER) { return .OpenTask(id) }
+    .None
+}
+
+priv fn board_on_command_key(mut s: BoardScreen, move text: str, ev: terminal.Event) -> BoardAction {
+    if board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
+    if board_key_is(ev, terminal.KEY_ENTER) {
+        let command = text.trim()
+        if command == "board" { return .OpenSetup }
+        if command == "q" { return .Quit }
+        if !command.is_empty() { s.message = "Unknown command: $command" }
+        return .Redraw
+    }
+    if board_key_is(ev, terminal.KEY_BACKSPACE) {
+        if !text.is_empty() { s.prompt = .Command(text[0..text.len() - 1].clone()) }
+        return .Redraw
+    }
+    // Only printable ASCII: every command is ASCII, and Backspace may then drop one byte.
+    if ev is .Key { code, mods, .. } {
+        let other_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)
+        if other_mods == 0 && code >= ' ' && code <= '~' { text.push(std.text.from_scalar(code)) }
+    }
+    s.prompt = .Command(move text)
+    .Redraw
+}
+
+priv fn board_on_picker_key(mut s: BoardScreen, id: u64, move targets: Vec<core.Column>, at: u64, ev: terminal.Event) -> BoardAction {
+    if board_key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
+    if board_key_is(ev, terminal.KEY_ENTER) { return .MoveTask { id, column: targets[at].id.clone() } }
+    let last = targets.len() - 1
+    let next = if board_key_is(ev, 'j') { std.num.min(at + 1, last) } else if board_key_is(ev, 'k') { at.saturating_sub(1) } else { at }
+    s.prompt = .Move { id, targets, at: next }
+    if next == at { .None } else { .Redraw }
+}
+
+priv fn board_start_move(mut s: BoardScreen, id: u64, side: BoardSide) -> BoardAction {
+    let allowed = core.allowed_moves(s.board, board_column_id(s))
+    let targets: Vec<core.Column> = []
+    for i in 0..s.board.columns.len() {
+        let on_side = match side { .Left => i < s.column, .Right => i > s.column }
+        if on_side && allowed.contains(s.board.columns[i].id) { targets.push(s.board.columns[i].clone()) }
+    }
+    if targets.is_empty() {
+        let side_name = match side { .Left => "left", .Right => "right" }
+        s.message = "${s.board.columns[s.column].name} has no move to the $side_name"
+        return .Redraw
+    }
+    if targets.len() == 1 { return .MoveTask { id, column: targets[0].id.clone() } }
+    s.prompt = .Move { id, targets, at: 0 }
+    .Redraw
+}
+
+/// Selects the closest existing column and row.
+priv fn board_go_to(mut s: BoardScreen, column: u64, row: u64) -> BoardAction {
+    s.column = std.num.min(column, s.board.columns.len().saturating_sub(1))
+    s.row = std.num.min(row, board_column_tasks(s, s.column).len().saturating_sub(1))
+    .Redraw
+}
+
+/// `old_ids` are the tasks of `old_column` before a refresh, with the selection at `s.row`.
+priv fn board_restore_selection(mut s: BoardScreen, old_column: str, old_ids: Vec<u64>) {
+    let old_row = s.row
+    if old_row < old_ids.len() {
+        if board_task_index(s, old_ids[old_row]) is .Some(_) {
+            s.select_task(old_ids[old_row])
+            return
+        }
+    }
+    let _ = board_go_to(mut s, board_column_index(s, old_column) ?? s.column, old_row)
+    for distance in 1..=old_ids.len() {
+        for candidate in [old_row + distance, old_row.wrapping_sub(distance)] {
+            if candidate >= old_ids.len() { continue }
+            let .Some(index) = board_task_index(s, old_ids[candidate]) else { continue }
+            if s.tasks[index].column == old_column {
+                s.select_task(old_ids[candidate])
+                return
+            }
+        }
+    }
+}
+
+priv fn board_column_id(s: BoardScreen) -> str {
+    if s.column < s.board.columns.len() { s.board.columns[s.column].id.clone() } else { "" }
+}
+
+priv fn board_column_index(s: BoardScreen, id: str) -> Option<u64> {
+    for i in 0..s.board.columns.len() { if s.board.columns[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Indices into `s.tasks` of the tasks in the column at `column`, in order.
+priv fn board_column_tasks(s: BoardScreen, column: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if column >= s.board.columns.len() { return found }
+    for i in 0..s.tasks.len() { if s.tasks[i].column == s.board.columns[column].id { found.push(i) } }
+    found
+}
+
+priv fn board_task_index(s: BoardScreen, id: u64) -> Option<u64> {
+    for i in 0..s.tasks.len() { if s.tasks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn board_selected_id(s: BoardScreen) -> Option<u64> {
+    let tasks = board_column_tasks(s, s.column)
+    if s.row < tasks.len() { .Some(s.tasks[tasks[s.row]].id) } else { .None }
+}
+
+priv fn board_summary(s: BoardScreen, id: u64) -> str {
+    if board_task_index(s, id) is .Some(i) { s.tasks[i].summary.clone() } else { "" }
+}
+
+/// Untrusted text as one line without control codes.
+priv fn board_line(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut out, text, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// First item to show so that `selected` is among the `shown` of `total`, near the middle.
+priv fn board_window_start(selected: u64, shown: u64, total: u64) -> u64 {
+    std.num.min(selected.saturating_sub(shown / 2), total.saturating_sub(shown))
+}
+
+/// Draws the board. When rows run out, the selected task stays the longest.
+pub fn draw_board<Msg>(s: BoardScreen, status: str, width: u16, height: u16, mut v: tui.View<Msg>) {
+    if width == 0 || height == 0 { return }
+    let targets = match s.prompt { .Move { targets, .. } => targets.len(), _ => 0 }
+    let footer_height = board_footer_height(s, width, height, v.width_method)
+    let above_footer = height - footer_height
+    // Two rows stay for the column name and the selected task, unless the picker would vanish.
+    let picker_room = if above_footer > 2 { above_footer - 2 } else { std.num.min(above_footer, 1) }
+    let picker_height = std.num.min(targets, picker_room.to_u64()).to_u16()
+    let body_height = above_footer - picker_height
+
+    v.col(width: .Fixed(width), height: .Fixed(height)) { mut v =>
+        if body_height > 0 { board_draw_columns(s, width, body_height, mut v) }
+        if picker_height > 0 { board_draw_picker(s, width, picker_height, mut v) }
+        if footer_height > 0 { board_draw_footer(s, status, width, footer_height, mut v) }
+    }
+}
+
+/// One line, or more for a long message, whose end may hold the path of a kept file.
+priv fn board_footer_height(s: BoardScreen, width: u16, height: u16, method: ui.tokens.WidthMethod) -> u16 {
+    if !(s.prompt is .Closed) { return 1 }
+    if s.message.is_empty() { return if height > 1 { 1 } else { 0 } }
+    let message = board_line(s.message)
+    let text_width = (width - board_indent(width)).to_u64()
+    let room: u64 = if height > 3 { (height - 2).to_u64() } else { 1 }
+    let lines = 0u64
+    let at = 0u64
+    while at < message.len() && lines < room {
+        at = ui.tokens.wrap_break_with(message, at, message.len(), text_width, method).next
+        lines += 1
+    }
+    std.num.max(lines, 1).to_u16()
+}
+
+priv fn board_draw_columns<Msg>(s: BoardScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let total = s.board.columns.len()
+    let shown = std.num.min(std.num.max(width / BOARD_MIN_COLUMN_WIDTH, 1).to_u64(), std.num.max(total, 1))
+    let first = board_window_start(s.column, shown, total)
+    let column_width = width / shown.to_u16()
+    v.row(width: .Fixed(width), height: .Fixed(height)) { mut v =>
+        for i in first..std.num.min(first + shown, total) { board_draw_column(s, i, column_width, height, mut v) }
+    }
+}
+
+priv fn board_draw_column<Msg>(s: BoardScreen, column: u64, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let theme = v.theme()
+    let is_selected = column == s.column
+    let tasks = board_column_tasks(s, column)
+    let indent = board_indent(width)
+    let text_width = width - indent
+    let has_header = height > 1
+    let rows = (if has_header { height - 1 } else { height }).to_u64()
+    let first = if is_selected { board_window_start(s.row, rows, tasks.len()) } else { 0 }
+
+    v.col(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
+        if has_header {
+            let count = " (${tasks.len()})"
+            let name_width = text_width.to_u64().saturating_sub(count.len() + 1)
+            let name = ui.tokens.fit_with(board_line(s.board.columns[column].name), name_width, .Right, v.width_method)
+            let ink = if is_selected { theme.accent } else { theme.quiet }
+            board_draw_text("$name$count", text_width, .{ foreground: ink.foreground, bold: is_selected }, mut v)
+        }
+        for row in first..std.num.min(first + rows, tasks.len()) {
+            let summary = board_line(s.tasks[tasks[row]].summary)
+            if is_selected {
+                board_draw_choice(summary, row == s.row, text_width, mut v)
+            } else {
+                board_draw_text(summary, board_before_gap(text_width), .{}, mut v)
+            }
+        }
+    }
+}
+
+priv fn board_draw_picker<Msg>(s: BoardScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let .Move { targets, at, .. } = s.prompt else { return }
+    let first = board_window_start(at, height.to_u64(), targets.len())
+    let indent = board_indent(width)
+    v.col(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
+        for i in first..first + height.to_u64() {
+            board_draw_choice(board_line(targets[i].name), i == at, width - indent, mut v)
+        }
+    }
+}
+
+/// One line of a list, with `>` before the chosen one.
+priv fn board_draw_choice<Msg>(text: str, is_chosen: bool, width: u16, mut v: tui.View<Msg>) {
+    let marker_width = std.num.min(width, 2)
+    v.row(width: .Fixed(width), height: .Fixed(1)) { mut v =>
+        v.text(if is_chosen { ">" } else { "" }, width: .Fixed(marker_width), height: .Fixed(1), bold: true)
+        board_draw_text(text, board_before_gap(width - marker_width), .{ bold: is_chosen }, mut v)
+    }
+}
+
+/// The empty cell before each line, dropped where every cell counts.
+priv fn board_indent(width: u16) -> u16 { if width > 3 { 1 } else { 0 } }
+
+/// Leaves an empty cell before the next column.
+priv fn board_before_gap(width: u16) -> u16 { if width > 0 { width - 1 } else { 0 } }
+
+/// One line of clean text in exactly `width` cells.
+priv fn board_draw_text<Msg>(text: str, width: u16, style: tui.TextOptions, mut v: tui.View<Msg>) {
+    if width == 0 { return }
+    v.text(text, .{ width: .Fixed(width), height: .Fixed(1), ..style })
+}
+
+priv fn board_draw_footer<Msg>(s: BoardScreen, status: str, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let theme = v.theme()
+    let method = v.width_method
+    let indent = board_indent(width)
+    let text_width = width - indent
+    v.row(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
+        match s.prompt {
+            .Command(text) => board_draw_text(":$text█", text_width, .{ cut: .Left }, mut v),
+            .Delete(id) => board_draw_question("Delete \"", board_summary(s, id), "\"? y/n", text_width, mut v),
+            .Move { targets, at, .. } => board_draw_question("Move to ", targets[at].name, "? j/k Enter Esc", text_width, mut v),
+            .Closed => {
+                if !s.message.is_empty() {
+                    let ink = theme.warn.foreground
+                    v.text(board_line(s.message), width: .Fixed(text_width), height: .Fixed(height), wrap: true, foreground: ink)
+                    return
+                }
+                let line = board_line(status)
+                let hints_width = BOARD_KEY_HINTS.len().to_u16()
+                let has_hints = ui.tokens.str_width_with(line, method) + 2 + hints_width.to_u64() < text_width.to_u64()
+                let status_width = if has_hints { text_width - hints_width - 1 } else { text_width }
+                board_draw_text(line, status_width, .{ foreground: theme.quiet.foreground }, mut v)
+                if has_hints { board_draw_text(BOARD_KEY_HINTS, hints_width, .{ foreground: theme.faint.foreground }, mut v) }
+            },
+        }
+    }
+}
+
+/// Shortens `subject`, not the question around it.
+priv fn board_draw_question<Msg>(before: str, subject: str, after: str, width: u16, mut v: tui.View<Msg>) {
+    let subject_width = width.to_u64().saturating_sub(before.len() + after.len())
+    let short = ui.tokens.fit_with(board_line(subject), subject_width, .Right, v.width_method)
+    board_draw_text("$before$short$after", width, .{ bold: true }, mut v)
+}

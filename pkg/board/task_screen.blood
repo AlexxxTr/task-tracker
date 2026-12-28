@@ -1,0 +1,72 @@
+namespace board
+
+@derive(Copy, Eq, Show)
+pub enum TaskAction { None, Redraw, Back, Edit { id: u64 } }
+
+pub struct TaskScreen {
+    task: core.Task,
+    priv offset: u32, // lines scrolled off the top
+    priv max_offset: u32, // as of the last draw, which knows the wrapped height
+    priv pending_g: bool,
+}
+
+pub fn TaskScreen.new(task: core.Task) -> TaskScreen {
+    TaskScreen { task: task.clone(), offset: 0, max_offset: 0, pending_g: false }
+}
+
+pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
+    if !board_is_press(ev) { return .None }
+    if s.pending_g {
+        s.pending_g = false
+        if !board_key_is(ev, 'g') { return .None }
+        s.offset = 0
+        return .Redraw
+    }
+    if board_key_is(ev, 'g') { s.pending_g = true; return .None }
+    if board_key_is(ev, 'j') { s.offset = std.num.min(s.offset + 1, s.max_offset); return .Redraw }
+    if board_key_is(ev, 'k') { s.offset = s.offset.saturating_sub(1); return .Redraw }
+    if board_key_is(ev, 'G') { s.offset = s.max_offset; return .Redraw }
+    if board_key_is(ev, 'e') { return .Edit(s.task.id) }
+    if board_key_is(ev, 'q') || board_key_is(ev, terminal.KEY_ESCAPE) { return .Back }
+    .None
+}
+
+/// Draws the summary, then `body` (the rendered description), scrolling together.
+@inline
+pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.View<Msg>, body: (mut tui.View<Msg>) -> ()) {
+    if width == 0 || height == 0 { return }
+    let theme = v.theme()
+    let indent = board_indent(width)
+    let text_height = if height > 1 { height - 1 } else { height }
+    let slot = v.decl.scrolls.len()
+    let screen = v.open_col(width: .Fixed(width), height: .Fixed(height))
+    defer v.end(move screen)
+
+    v.scroll("task", width: .Fixed(width), height: .Fixed(text_height), offset_y: s.offset, padding: .{ left: indent.to_u8() }) { mut v =>
+        // A scroll lets its children grow sideways; this column makes long lines wrap.
+        let text = v.open_col(width: .Fill)
+        defer v.end(move text)
+        v.text(board_line(s.task.summary), bold: true, wrap: true, foreground: theme.title.foreground)
+        v.spacer(.Fill, .Fixed(1))
+        body(mut v)
+    }
+    task_keep_in_bounds(mut s, slot, mut v)
+    if height > 1 {
+        let hints_width = width - indent
+        v.row(width: .Fixed(width), height: .Fixed(1), padding: .{ left: indent.to_u8() }) { mut v =>
+            board_draw_text("j/k scroll  e edit  q back", hints_width, .{ foreground: theme.faint.foreground }, mut v)
+        }
+    }
+}
+
+/// Measures the text just declared in scroll `slot`, because painting doesn't limit the offset.
+priv fn task_keep_in_bounds<Msg>(mut s: TaskScreen, slot: u64, mut v: tui.View<Msg>) {
+    let laid = tui.engine.Laid.new(v.decl.len())
+    laid.width_method = v.width_method
+    tui.engine.layout(v.decl, v.cols, v.rows, mut laid)
+    let node = v.decl.scrolls[slot].node.to_u64()
+    let hidden = laid.content_h[node].saturating_sub(laid.inner[node].h.to_u64())
+    s.max_offset = std.num.min(hidden, std.u32.MAX.to_u64()).to_u32()
+    s.offset = std.num.min(s.offset, s.max_offset)
+    v.decl.scrolls[slot].offset_y = s.offset
+}

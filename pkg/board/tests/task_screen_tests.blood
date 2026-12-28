@@ -1,0 +1,152 @@
+namespace board
+
+@derive(Copy)
+priv enum TaskTestMsg { Nop }
+
+priv fn task_test_screen(summary: str) -> TaskScreen {
+    TaskScreen.new(core.Task {
+        id: 7, summary: summary.clone(), description: "", column: "todo", version: 1,
+        created_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+    })
+}
+
+priv fn task_test_key(mut s: TaskScreen, code: u32, mods: u8, kind: u8) -> TaskAction {
+    s.on_key(terminal.Event.Key { code, mods, kind })
+}
+
+priv fn task_test_type(mut s: TaskScreen, keys: str) -> TaskAction {
+    let last = TaskAction.None
+    for c in keys.chars() { last = task_test_key(mut s, c, 0, terminal.KEY_PRESS) }
+    last
+}
+
+/// Draws the task with a body of `lines` numbered lines.
+priv fn task_test_draw(mut s: TaskScreen, width: u16, height: u16, lines: u64) -> tui.TestApp<TaskTestMsg> {
+    let app = tui.TestApp.new<TaskTestMsg>(width, height)
+    app.draw { mut v =>
+        draw_task(mut s, width, height, mut v) { mut v =>
+            for i in 0..lines { v.text("line $i") }
+        }
+    }
+    app
+}
+
+/// Compares a row without the scrollbar that may follow it.
+priv fn task_test_row_is(app: tui.TestApp<TaskTestMsg>, row: u64, want: str) -> bool {
+    let got = app.row(row)
+    got == want || got.starts_with("$want ")
+}
+
+test "the task view shows the summary, the body and key hints" {
+    let s = task_test_screen("Fix login")
+    let app = task_test_draw(mut s, 40, 10, 2)
+    assert app.row(0) == " Fix login"
+    assert app.row(1) == ""
+    assert app.row(2) == " line 0"
+    assert app.row(3) == " line 1"
+    assert app.row(9) == " j/k scroll  e edit  q back"
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "j and k scroll one line and stop at both ends" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    assert task_test_type(mut s, "k") == .Redraw
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+    task_test_type(mut s, "jjj")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " line 1")
+    for _ in 0..100 { task_test_type(mut s, "j") }
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 8, " line 29")
+    task_test_type(mut s, "k")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 8, " line 28")
+}
+
+test "gg and G go to the top and the bottom" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    task_test_type(mut s, "G")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 8, " line 29")
+    task_test_type(mut s, "gg")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+    task_test_key(mut s, 'g', terminal.MOD_SHIFT, terminal.KEY_PRESS)
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 8, " line 29")
+}
+
+test "a lone g followed by another key does nothing" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    assert task_test_type(mut s, "gj") == .None
+    assert task_test_type(mut s, "gq") == .None
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+}
+
+test "a body that fits doesn't scroll" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 3)
+    task_test_type(mut s, "jjG")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 3), 0, " Fix login")
+}
+
+test "the view stays within bounds after the text shrinks or the screen grows" {
+    let s = task_test_screen("Fix login")
+    task_test_draw(mut s, 40, 10, 30)
+    task_test_type(mut s, "G")
+    task_test_draw(mut s, 40, 10, 30)
+    assert task_test_row_is(task_test_draw(mut s, 40, 20, 30), 18, " line 29")
+    assert task_test_row_is(task_test_draw(mut s, 40, 20, 3), 0, " Fix login")
+}
+
+test "e edits, q and Esc go back" {
+    let s = task_test_screen("Fix login")
+    assert task_test_type(mut s, "e") == .Edit(7)
+    assert task_test_type(mut s, "q") == .Back
+    assert task_test_key(mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS) == .Back
+    assert task_test_type(mut s, "x") == .None
+}
+
+test "releases and Ctrl-C are ignored in the task view" {
+    let s = task_test_screen("Fix login")
+    assert task_test_key(mut s, 'q', 0, terminal.KEY_RELEASE) == .None
+    assert task_test_key(mut s, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS) == .None
+    task_test_draw(mut s, 40, 10, 30)
+    task_test_type(mut s, "G")
+    task_test_type(mut s, "g")
+    task_test_key(mut s, 'g', 0, terminal.KEY_RELEASE)
+    task_test_type(mut s, "g")
+    assert task_test_row_is(task_test_draw(mut s, 40, 10, 30), 0, " Fix login")
+}
+
+test "a long or hostile summary wraps without breaking the layout" {
+    let s = task_test_screen("日本語日本語日本語日本語\u{1b}[2J👩‍👩‍👧‍👦 and\nmore words to wrap here")
+    let app = task_test_draw(mut s, 20, 10, 2)
+    assert app.contains("words")
+    assert app.contains("line 1")
+    assert !app.contains("[2J")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "a long body line wraps and its last line can be reached" {
+    let s = task_test_screen("Fix login")
+    let app = tui.TestApp.new<TaskTestMsg>(20, 5)
+    for _ in 0..2 {
+        app.draw { mut v =>
+            draw_task(mut s, 20, 5, mut v) { mut v => v.text("one two three four five six seven eight nine ten", wrap: true) }
+        }
+        task_test_type(mut s, "G")
+    }
+    assert app.contains("ten")
+    assert !app.contains("Fix login")
+}
+
+test "the task view draws at every small size" {
+    let s = task_test_screen("Fix login")
+    for width in 1u16..=12 {
+        for height in 1u16..=6 {
+            let app = task_test_draw(mut s, width, height, 30)
+            task_test_type(mut s, "G")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        }
+    }
+    let app = tui.TestApp.new<TaskTestMsg>(1, 1)
+    let _ = app.draw { mut v => draw_task(mut s, 0, 0, mut v) { mut v => v.text("x") } }
+}
