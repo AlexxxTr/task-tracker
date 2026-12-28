@@ -1,6 +1,6 @@
 # Task tracker design
 
-Status: option A, blocked moves and "one command, splittable later" were agreed on 2026-12-28.
+Status: approved on 2026-12-28, including the column-list setup screen in place of a TOML file.
 Items marked **(call)** are the author's choices, open to correction.
 
 ## Intent
@@ -52,7 +52,8 @@ Options **(call)**: `--port` (default 8080) and `--db` (default
 ```
 main.blood    arguments, chooses which parts run
 pkg/board     screens, keys, markdown, editor
-pkg/api       TrackerApi service, HTTP routes, SQLite store
+pkg/api       TrackerApi service, HTTP routes, local-only guard
+pkg/store     SQLite layer for TrackerApi
 pkg/core      tasks, columns, flow rules, task-file format (no I/O)
 pkg/*/tests/  all tests
 ```
@@ -95,7 +96,7 @@ from the start, and the board must show it, although the local store rarely caus
 | `o` `e` | create / edit in the editor |
 | `Enter` | task view: rendered summary and description, scrolls with `j` `k` |
 | `dd` | delete, after confirmation |
-| `:board` | edit columns and flow as TOML in the editor |
+| `:board` | open board setup |
 | `r` | reload |
 | `q` | go back, or quit from the board |
 
@@ -104,6 +105,31 @@ Selection follows the task's id across reloads. The mouse is not used.
 
 Markdown is drawn from the `md` package's parsed events: headings, lists, code, links, emphasis.
 Text from tasks is untrusted, so terminal control sequences are removed.
+
+## Board setup
+
+```
+ Board setup                                      * unsaved
+ Columns              From "Doing", tasks can move to
+   1 Todo             [x] Todo
+ > 2 Doing            [ ] Review
+   3 Review           [x] Done
+   4 Done
+ Todo → Doing    Doing → Todo, Done    Review → Done    Done → Doing
+ j/k select  Tab switch side  Space toggle  o add  r rename
+ J/K reorder  dd remove  s save  q back
+```
+
+- Works on a draft; nothing changes until `s`. Leaving with unsaved changes asks first.
+- The right side lists every other column, so a column can't point at itself.
+- `o` and `r` open a one-line name field: Enter accepts, Esc cancels, an empty name is refused.
+- Ids are generated from the name when a column is added, never shown, and never change. Renaming
+  and reordering therefore keep the flow and tasks.
+- A column with tasks can't be removed, nor can the last column; the screen says why. Removing a
+  column also removes moves to it.
+- A new column has no moves ticked. Columns that can't be entered or left get a hint, not an error.
+- The board has a version. If it changed meanwhile, saving is refused as a conflict **(call)** and
+  the draft stays on screen.
 
 ## Editor
 
