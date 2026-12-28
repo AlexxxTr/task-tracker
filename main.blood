@@ -68,7 +68,11 @@ priv fn run_board(api_status: str) -> u8
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
         std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
     } {
-    if board.run(api_status) == 0 { 0 } else { complain("the board needs a working terminal") }
+    let closed = board.run(api_status)
+    for path in closed.unsaved_files {
+        std.sys.Stdio.eprintln("tracker: text you didn't save is in ${terminal.sanitize(path)}")
+    }
+    if closed.terminal_worked { 0 } else { complain("the board needs a working terminal") }
 }
 
 priv fn run_api(port: u16) -> u8

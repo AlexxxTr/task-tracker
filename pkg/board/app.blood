@@ -66,6 +66,21 @@ fn App.on_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerA
     }
 }
 
+/// Gives pasted bytes to an open name field; everything else ignores them.
+fn App.on_paste(mut a: App, pasted: [u8]) -> tui.Action {
+    match move std.mem.replace(mut a.screen, AppScreen.Board) {
+        .Setup(view) => {
+            let action = view.paste(std.text.from_utf8_lossy(pasted))
+            a.screen = .Setup(view)
+            if action == .Redraw { .Redraw } else { .None }
+        },
+        other => {
+            a.screen = other
+            .None
+        },
+    }
+}
+
 fn App.on_message(mut a: App, msg: AppMsg) -> tui.Action needs { api.TrackerApi } {
     match msg { .Changed => a.reload() }
     .Redraw
@@ -92,6 +107,9 @@ fn App.draw(mut a: App, mut v: tui.View<AppMsg>) {
 
 /// The edit that the last key asked for, once.
 fn App.take_edit(mut a: App) -> Option<AppEdit> { std.mem.replace(mut a.edit, .None) }
+
+/// The files with text that was never saved, oldest first.
+fn App.unsaved_files(a: App) -> Vec<str> { a.kept.map { text => text.path.clone() } }
 
 /// Saves what came out of the editor. The file is deleted only after its text is stored.
 fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.TrackerApi, std.sys.Fs } {
@@ -317,9 +335,14 @@ fn app_watch(inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
     }
 }
 
+/// How the board ended.
+pub struct Closed {
+    terminal_worked: bool,
+    unsaved_files: Vec<str>, // kept files with text that was never saved
+}
+
 /// Runs the board in the terminal until the user quits. `api_status` is shown on its last line.
-/// Gives 0, or 1 when the terminal can't be used.
-pub fn run(api_status: str) -> u8
+pub fn run(api_status: str) -> Closed
     needs {
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
@@ -331,23 +354,30 @@ pub fn run(api_status: str) -> u8
     defer std.sync.Channel.release(inbox)
     let app = App.open(api_status)
 
-    scope {
+    let terminal_worked = scope {
         let watcher = fork { app_watch(inbox, waker) }
         defer std.tasks.Task.cancel(move watcher)
-        while true {
+        loop {
             let config = tui.RunConfig { title: "tracker", mouse: false }
             let rt = tui.Runtime.new<AppMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
             let status = tui.run(
                 mut rt, mut app, config, wake, inbox,
                 { mut a, mut v => a.draw(mut v) },
                 { mut a, move msg => a.on_message(msg) },
-                { mut a, ev, _ => a.on_key(ev) },
+                { mut a, ev, rx => app_on_event(mut a, ev, rx) },
             )
-            if status != 0 { return 1 }
-            let .Some(edit) = app.take_edit() else { return 0 }
+            if status != 0 { break false }
+            let .Some(edit) = app.take_edit() else { break true }
             let outcome = edit_in_editor(edit.draft)
             app.finish_edit(edit, outcome)
         }
-        0
     }
+    Closed { terminal_worked, unsaved_files: app.unsaved_files() }
+}
+
+/// Handles one event; a paste's text is in `input`.
+priv fn app_on_event(mut a: App, ev: terminal.Event, input: [u8]) -> tui.Action needs { api.TrackerApi } {
+    let .Paste { span } = ev else { return a.on_key(ev) }
+    let start = span.off.to_u64()
+    a.on_paste(input[start..start + span.len.to_u64()])
 }

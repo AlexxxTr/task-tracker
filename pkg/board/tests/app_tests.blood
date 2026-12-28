@@ -190,6 +190,45 @@ test "a saved board is stored and shown" {
     }
 }
 
+test "pasted text goes into an open name field and nowhere else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            let pasted = std.bytes.of_str("In review")
+            assert a.on_paste(pasted) == .None
+            app_type(mut a, ":board\n")
+            assert a.on_paste(pasted) == .None
+            assert !app_shows(mut a, "In review")
+
+            app_type(mut a, "o")
+            assert a.on_paste(pasted) == .Redraw
+            assert app_shows(mut a, "New column: In review")
+            app_type(mut a, "\ns")
+            assert api.TrackerApi.get_board()?.columns[1].name == "In review"
+        }
+    }
+}
+
+test "pasting invalid UTF-8 keeps the readable part" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = App.open("")
+            app_type(mut a, ":board\no")
+            let pasted: Vec<u8> = ['Q', 'A', 0xff, 0xe2, 0x82]
+            assert a.on_paste(pasted) == .Redraw
+            assert app_shows(mut a, "New column: QA")
+        }
+    }
+}
+
 test "a column that gained a task can't be removed, and the draft stays" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-app")?
@@ -272,6 +311,7 @@ test "a task changed while it was edited keeps both texts" {
             assert after.contains("Saved") && after.contains(file)
             app_type(mut a, "j")
             assert !app_shows(mut a, file)
+            assert a.unsaved_files().is_empty()
             assert std.sys.Fs.exists(file)?
         }
     }
@@ -325,6 +365,7 @@ test "an edit that failed shows the reason and the kept file" {
             a.finish_edit(third, .Failed { reason: "Bad", path: "/tmp/second.md" })
             app_type(mut a, "j")
             assert app_shows(mut a, "Unsaved text: /tmp/second.md (+1 more)")
+            assert a.unsaved_files() == ["/tmp/kept.md", "/tmp/second.md"]
         }
     }
 }
