@@ -22,6 +22,7 @@ struct SetupScreen {
     target: u64, // position among the selected column's checkboxes
     side: SetupSide,
     mode: SetupMode,
+    asked_in: SetupMode, // where to go on when the changes aren't discarded
     name: tui.TextInputState,
     message: str,
     d_pressed: bool,
@@ -37,6 +38,7 @@ fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
         target: 0,
         side: .Columns,
         mode: .Browse,
+        asked_in: .Browse,
         name: tui.TextInputState.single_line(),
         message: "",
         d_pressed: false,
@@ -45,10 +47,15 @@ fn SetupScreen.new(board: core.Board, tasks: Vec<core.Task>) -> SetupScreen {
 }
 
 /// Shows `text` until the next key.
-fn SetupScreen.set_message(mut s: SetupScreen, text: str) { s.message = text.clone() }
+fn SetupScreen.set_message(mut s: SetupScreen, text: str) {
+    s.message = text.clone()
+    // The message hides what a first `d` waits for.
+    s.d_pressed = false
+}
 
 fn SetupScreen.on_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
     let .Key { code, mods, kind, .. } = ev else { return .None }
+    if board_is_ctrl_c(ev) { return setup_ctrl_c_key(mut s, ev) }
     if !board_is_press(ev) { return .None }
     if board_is_repeat(ev) {
         let repeats = match s.mode {
@@ -105,8 +112,7 @@ priv fn setup_browse_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction 
     }
     if setup_pressed(ev, 'q') {
         if !setup_is_unsaved(s) { return .Leave }
-        s.mode = .Discarding
-        return .Redraw
+        return setup_ask_discard(mut s)
     }
 
     let changes_columns = setup_pressed(ev, 'o') || setup_pressed(ev, 'r') || setup_pressed(ev, 'd')
@@ -222,8 +228,24 @@ priv fn setup_accept_name(mut s: SetupScreen) {
 priv fn setup_discard_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
     if setup_pressed(ev, 'y') { return .Leave }
     if !setup_pressed(ev, 'n') && !setup_pressed(ev, terminal.KEY_ESCAPE) { return .None }
-    s.mode = .Browse
+    s.mode = s.asked_in
     .Redraw
+}
+
+priv fn setup_ask_discard(mut s: SetupScreen) -> SetupAction {
+    s.asked_in = s.mode
+    s.mode = .Discarding
+    .Redraw
+}
+
+/// Asks before unsaved changes are lost. `.None` leaves Ctrl-C to the terminal loop, which quits.
+priv fn setup_ctrl_c_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
+    if !setup_is_unsaved(s) { return .None }
+    // Holding Ctrl-C doesn't answer the question it opened.
+    if s.mode == .Discarding { return if board_is_repeat(ev) { .Redraw } else { .None } }
+    s.message = ""
+    s.d_pressed = false
+    setup_ask_discard(mut s)
 }
 
 /// How many rows each part of the screen gets.

@@ -108,6 +108,8 @@ quits_cleanly() {
     [ "$now" = "$plain_terminal" ] || fail "the terminal changed from [$plain_terminal] to [$now]"
 }
 
+lost_shows() { case $(mux capture-pane -pJ -t lost 2>/dev/null) in *"$1"*) ;; *) return 1 ;; esac; }
+
 editor_is_open() { [ -s "$tmp/editor-file" ]; }
 opens_editor() {
     until_ok "$WAIT_SECONDS" editor_is_open || fail "the editor never opened"
@@ -176,13 +178,14 @@ EOF
 # this test compares. The trap keeps it alive when Ctrl-C reaches everything in the terminal.
 cat >"$tmp/shell" <<EOF
 trap : INT
-printf 'ready> '
-while read -r arguments; do
+while :; do
+    printf 'ready> '
+    # Ctrl-C interrupts this too.
+    read -r arguments || continue
     clear
     sh -c 'echo \$\$ >pid; exec "\$@"' sh "$tracker" \$arguments
     echo \$? >exit.new
     mv exit.new exit
-    printf 'ready> '
 done
 EOF
 chmod +x "$tmp/editor"
@@ -277,12 +280,23 @@ finish_editor $'My own words\n'
 sees "Not saved"
 api GET "/tasks/$task"
 contains '"summary":"Changed elsewhere"'
+first_kept=$edited_file
+types o
+opens_editor
+finish_editor $'\nNo summary\n'
+sees "The first line must be the summary"
+second_kept=$edited_file
+types o
+opens_editor
+finish_editor $'Unrelated\n'
+sees "> Unrelated"
 
 step "q ends the tracker, frees the port and restores the terminal"
 types q
 quits_cleanly
-sees "tracker: text you didn't save is in $edited_file"
-[ "$(cat "$edited_file")" = "My own words" ] || fail "the kept file lost its text"
+sees "tracker: text you didn't save is in $first_kept"
+sees "tracker: text you didn't save is in $second_kept"
+[ "$(cat "$first_kept")" = "My own words" ] || fail "the kept file lost its text"
 
 step "tracker serve serves the same tasks"
 "$tracker" serve --port "$port" --db "$db" 2>"$tmp/serve.log" &
@@ -317,5 +331,43 @@ api GET /board
 answers 200
 presses C-c
 quits_cleanly
+
+step "Ctrl-C asks before it drops unsaved changes to the board"
+start --port "$port" --db "$db"
+sees "API :$port"
+types ":board"
+presses Enter
+sees "Board setup"
+types J
+sees "* unsaved"
+presses C-c
+sees "Discard changes? y/n"
+presses C-c
+quits_cleanly
+
+step "pressing Ctrl-C again and again while text is refused doesn't hide its file"
+start --port "$port" --db "$db"
+sees "API :$port"
+types o
+opens_editor
+finish_editor $'\nNo summary\n'
+for _ in {1..2000}; do
+    if ended; then break; fi
+    presses C-c
+done
+quits_cleanly
+sees "tracker: text you didn't save is in $edited_file"
+
+step "a kept file is named when the terminal is gone"
+mux new-session -d -s lost -c "$tmp" \
+    "trap '' HUP; '$tracker' board --db '$db' 2>lost.log; echo \$? >lost.exit.new; mv lost.exit.new lost.exit"
+until_ok "$WAIT_SECONDS" lost_shows "API off" || fail "the second board never opened"
+mux send-keys -t lost o
+opens_editor
+mux kill-session -t lost
+finish_editor $'\nNo summary\n'
+until_ok "$WAIT_SECONDS" [ -s lost.exit ] || fail "the tracker didn't end"
+[ "$(cat lost.exit)" = 1 ] || fail "the exit code was $(cat lost.exit)"
+grep -qF "tracker: text you didn't save is in $edited_file" lost.log || fail "the tracker said: $(cat lost.log)"
 
 echo "ok"

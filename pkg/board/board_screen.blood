@@ -101,7 +101,11 @@ pub fn BoardScreen.select_task(mut s: BoardScreen, id: u64) {
 }
 
 /// Shows `text` on the last line until the next key; an open prompt goes first.
-pub fn BoardScreen.set_message(mut s: BoardScreen, text: str) { s.message = text.clone() }
+pub fn BoardScreen.set_message(mut s: BoardScreen, text: str) {
+    s.message = text.clone()
+    // The message hides what a first `d` waits for.
+    if s.pending == 'd' { s.pending = 0 }
+}
 
 pub fn BoardScreen.on_key(mut s: BoardScreen, ev: terminal.Event) -> BoardAction {
     let .Key { code, .. } = ev else { return .None }
@@ -144,8 +148,10 @@ priv fn board_is_press(ev: terminal.Event) -> bool {
     let .Key { code, kind, .. } = ev else { return false }
     // The numbers the Kitty protocol gives to the lock keys and to the modifier keys.
     let is_modifier = (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454)
-    kind != terminal.KEY_RELEASE && !is_modifier && !tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+    kind != terminal.KEY_RELEASE && !is_modifier && !board_is_ctrl_c(ev)
 }
+
+priv fn board_is_ctrl_c(ev: terminal.Event) -> bool { tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) }
 
 /// Whether `ev` comes from holding a key. Only moving, scrolling and typing may use it.
 priv fn board_is_repeat(ev: terminal.Event) -> bool {
@@ -297,10 +303,12 @@ priv fn board_restore_selection(mut s: BoardScreen, old_column: str, old_ids: Ve
     }
 }
 
-/// The column with tasks nearest to the selected position, or that position if no column has any.
+/// The column with tasks nearest to a selected column that is gone, or its old position if no
+/// column has any. That position now holds the column that was to its right.
 priv fn board_nearest_filled_column(s: BoardScreen) -> u64 {
-    for distance in 0..=s.board.columns.len() {
-        for candidate in [s.column + distance, s.column.wrapping_sub(distance)] {
+    for distance in 0..=std.num.max(s.column, s.board.columns.len()) {
+        // Wraps past the first column to a position that no column has.
+        for candidate in [s.column + distance, s.column.wrapping_sub(1 + distance)] {
             if !board_column_tasks(s, candidate).is_empty() { return candidate }
         }
     }

@@ -1,0 +1,20 @@
+namespace task_tracker
+
+@timeout(ms: 20000)
+test "a server that stops by itself changes the status and leaves its reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-main")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        // Accepting connections on an ordinary file fails at once.
+        let not_a_socket = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move not_a_socket)
+        let status = std.sync.Mutex.new("API :8080")
+        let problem = std.sync.Mutex.new<Option<str>>(.None)
+        provide { store.Sqlite(path) } { serve_beside_board(not_a_socket, status, problem) }
+        let reason = std.sync.Mutex.into_inner(move problem) ?? ""
+        assert !reason.is_empty()
+        assert std.sync.Mutex.into_inner(move status) == "API off: $reason"
+    }
+}

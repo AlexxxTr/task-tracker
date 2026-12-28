@@ -330,6 +330,48 @@ test "holding a key types in the name field but doesn't accept, cancel or answer
     assert setup_shows(s, "Discard changes? y/n")
 }
 
+fn setup_ctrl_c(mut s: SetupScreen, kind: u8 = terminal.KEY_PRESS) -> SetupAction {
+    setup_key(mut s, 'c', terminal.MOD_CTRL, kind)
+}
+
+test "Ctrl-C asks before unsaved changes are lost, and quits the second time" {
+    let s = setup_screen()
+    // `.None` lets the terminal loop quit.
+    assert setup_ctrl_c(mut s) == .None
+    let _ = setup_type(mut s, "J")
+    assert setup_ctrl_c(mut s) == .Redraw
+    assert setup_shows(s, "Discard changes? y/n")
+    assert setup_ctrl_c(mut s, terminal.KEY_RELEASE) == .None
+    // Holding Ctrl-C is not a second answer.
+    assert setup_ctrl_c(mut s, terminal.KEY_REPEAT) == .Redraw
+    assert setup_ctrl_c(mut s) == .None
+
+    let _ = setup_type(mut s, "n")
+    assert setup_ctrl_c(mut s) == .Redraw
+    assert setup_type(mut s, "y") == .Leave
+}
+
+test "Ctrl-C while typing a name asks about unsaved changes, and n goes back to the name" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "oHalf")
+    assert setup_ctrl_c(mut s) == .None
+    let _ = setup_key(mut s, terminal.KEY_ESCAPE)
+    let _ = setup_type(mut s, "JoHalf")
+    assert setup_ctrl_c(mut s) == .Redraw
+    assert setup_shows(s, "Discard changes? y/n")
+    let _ = setup_type(mut s, "n")
+    assert setup_shows(s, "New column: Half")
+}
+
+test "a new message on the setup screen cancels a half-typed dd" {
+    let s = setup_screen()
+    let _ = setup_type(mut s, "d")
+    s.set_message("The disk is full")
+    let _ = setup_type(mut s, "d")
+    assert setup_column_names(s) == "Todo|Doing|Review|Done"
+    assert setup_shows(s, "Press d again to remove")
+}
+
 test "a column with tasks stays, and the screen says why" {
     let s = SetupScreen.new(setup_sketch_board(), [setup_task(1, "doing"), setup_task(2, "doing"), setup_task(3, "todo")])
     let _ = setup_type(mut s, "jdd")

@@ -42,37 +42,55 @@ priv fn run_board_and_api(port: u16) -> u8
         std.sys.IoError { kind, .. } => return run_board("API off: ${listen_problem(port, kind)}"),
     }
     defer std.sys.Net.close_quiet(move listener)
+    let status = std.sync.Mutex.new("API :$port")
+    defer { let _ = std.sync.Mutex.into_inner(move status) }
     let problem = std.sync.Mutex.new<Option<str>>(.None)
     let code = scope {
-        let server = fork { serve_beside_board(listener, problem) }
+        let server = fork { serve_beside_board(listener, status, problem) }
         defer std.tasks.Task.cancel(move server)
-        run_board("API :$port")
+        run_board_showing(status)
     }
     // Not earlier: while the board is open, this would corrupt the screen.
     if std.sync.Mutex.into_inner(move problem) is .Some(reason) { return complain("the API stopped: $reason") }
     code
 }
 
-/// Serves the API until its scope is cancelled. Leaves the reason in `problem` if it stops by itself.
-priv fn serve_beside_board(listener: std.os.Fd, problem: std.sync.Mutex<Option<str>>)
+/// Serves the API until its scope is cancelled. If it stops by itself, it changes `status`, which the
+/// board shows, and leaves the reason in `problem`.
+priv fn serve_beside_board(listener: std.os.Fd, status: view std.sync.Mutex<str>, problem: view std.sync.Mutex<Option<str>>)
     needs { api.TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try { api.serve(listener)? } catch {
         std.sys.IoError { kind, .. } => {
-            if kind != .Other(std.os.ECANCELED) { problem.with { mut p => p = .Some(kind.message()) } }
+            if kind == .Other(std.os.ECANCELED) { return }
+            let reason = kind.message()
+            status.with { mut s => s = "API off: $reason" }
+            problem.with { mut p => p = .Some(reason.clone()) }
         },
     }
 }
 
+/// Runs the board with a status that stays the same.
 priv fn run_board(api_status: str) -> u8
     needs {
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
         std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
     } {
-    let closed = board.run(api_status)
-    for path in closed.unsaved_files {
-        std.sys.Stdio.eprintln("tracker: text you didn't save is in ${terminal.sanitize(path)}")
+    let status = std.sync.Mutex.new(api_status.clone())
+    defer { let _ = std.sync.Mutex.into_inner(move status) }
+    run_board_showing(status)
+}
+
+priv fn run_board_showing(api_status: view std.sync.Mutex<str>) -> u8
+    needs {
+        api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        std.sys.Stdio, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+    let terminal_worked = board.run(api_status) { unsaved_files =>
+        for path in unsaved_files {
+            std.sys.Stdio.eprintln("tracker: text you didn't save is in ${terminal.sanitize(path)}")
+        }
     }
-    if closed.terminal_worked { 0 } else { complain("the board needs a working terminal") }
+    if terminal_worked { 0 } else { complain("the board needs a working terminal") }
 }
 
 priv fn run_api(port: u16) -> u8

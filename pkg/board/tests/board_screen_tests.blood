@@ -459,15 +459,55 @@ test "refresh selects the nearest task when the selected task's column is missin
     let s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
     s.select_task(3)
     s.refresh(board_test_flow_without("doing"), board_test_tasks())
-    // Review took its place but is empty; Todo and Done are equally near.
-    assert board_test_app(s, 80, 24).contains("> Set up repo")
-    assert board_test_type(mut s, "e") == .EditTask(4)
+    // Review took its place but is empty; Todo was next to it, Done was not.
+    assert board_test_app(s, 80, 24).contains("> Fix login")
+    assert board_test_type(mut s, "e") == .EditTask(1)
 
     s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
     s.select_task(4)
     s.refresh(board_test_flow_without("done"), board_test_tasks())
     assert board_test_app(s, 80, 24).contains("> Write docs")
     assert board_test_type(mut s, "e") == .EditTask(3)
+}
+
+/// A board with a column for each letter of `ids`, and no moves.
+priv fn board_test_columns(ids: str) -> core.Board {
+    let columns: Vec<core.Column> = []
+    for c: u32 in ids.chars() {
+        let id = std.text.from_scalar(c)
+        columns.push(core.Column { id: id.clone(), name: id, next: [] })
+    }
+    core.Board { version: 1, columns }
+}
+
+test "refresh counts columns from where the missing one was" {
+    let tasks: Vec<core.Task> = [board_test_task(1, "a", "In a"), board_test_task(2, "b", "In b"), board_test_task(4, "d", "In d")]
+    let s = BoardScreen.new(board_test_columns("abcd"), tasks)
+    s.select_task(2)
+    s.refresh(board_test_columns("acd"), tasks)
+    assert board_test_type(mut s, "e") == .EditTask(1)
+
+    // Equally near on both sides: the right one.
+    s = BoardScreen.new(board_test_columns("abd"), tasks)
+    s.select_task(2)
+    s.refresh(board_test_columns("ad"), tasks)
+    assert board_test_type(mut s, "e") == .EditTask(4)
+}
+
+test "refresh finds the only column with tasks when the last columns are gone" {
+    let tasks: Vec<core.Task> = [board_test_task(1, "a", "In a"), board_test_task(5, "e", "In e")]
+    let s = BoardScreen.new(board_test_columns("abcde"), tasks)
+    s.select_task(5)
+    s.refresh(board_test_columns("ab"), [tasks[0].clone()])
+    assert board_test_type(mut s, "e") == .EditTask(1)
+}
+
+test "a new message cancels a half-typed dd" {
+    let s = board_test_screen()
+    board_test_type(mut s, "d")
+    s.set_message("The disk is full")
+    assert board_test_type(mut s, "d") == .Redraw
+    assert board_test_footer(s) == " Press d again to delete"
 }
 
 test "refresh closes a prompt whose task is no longer shown" {

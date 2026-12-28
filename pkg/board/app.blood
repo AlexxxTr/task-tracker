@@ -11,9 +11,6 @@ struct AppEdit {
     draft: core.TaskDraft,
 }
 
-/// Text that couldn't be saved. `id` is `.None` when only a new task can take it.
-priv struct AppKeptText { id: Option<u64>, path: str }
-
 priv enum AppScreen {
     Board,
     Task { view: TaskScreen },
@@ -26,7 +23,7 @@ struct App {
     priv board: BoardScreen,
     priv screen: AppScreen, // drawn over the board
     priv edit: Option<AppEdit>, // waits for the terminal loop to stop
-    priv kept: Vec<AppKeptText>, // oldest first
+    priv kept: Vec<str>, // files with text that was never saved, oldest first
 }
 
 fn App.open(status: str) -> App needs { api.TrackerApi } {
@@ -81,6 +78,9 @@ fn App.on_paste(mut a: App, pasted: [u8]) -> tui.Action {
     }
 }
 
+/// Changes the API status on the last line.
+fn App.set_status(mut a: App, status: str) { a.status = status.clone() }
+
 fn App.on_message(mut a: App, msg: AppMsg) -> tui.Action needs { api.TrackerApi } {
     match msg { .Changed => a.reload() }
     .Redraw
@@ -109,7 +109,7 @@ fn App.draw(mut a: App, mut v: tui.View<AppMsg>) {
 fn App.take_edit(mut a: App) -> Option<AppEdit> { std.mem.replace(mut a.edit, .None) }
 
 /// The files with text that was never saved, oldest first.
-fn App.unsaved_files(a: App) -> Vec<str> { a.kept.map { text => text.path.clone() } }
+fn App.unsaved_files(a: App) -> Vec<str> { a.kept.clone() }
 
 /// Saves what came out of the editor. The file is deleted only after its text is stored.
 fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.TrackerApi, std.sys.Fs } {
@@ -117,19 +117,18 @@ fn App.finish_edit(mut a: App, edit: AppEdit, outcome: EditOutcome) needs { api.
         .Unchanged => a.reload(),
         .Failed { reason, path } => {
             a.reload()
-            app_refuse_edit(mut a, edit.id, reason, path)
+            app_refuse_edit(mut a, reason, path)
         },
         .Edited { draft, path } => match move (try app_store_edit(edit, draft)) {
             .Ok(task) => {
                 discard_edit(path)
                 a.reload()
                 a.board.select_task(task.id)
-                app_forget_kept(mut a, edit.id)
+                app_forget_kept(mut a, draft)
             },
             .Err(error) => {
                 a.reload()
-                // A deleted task can't take the text any more, but a new one can.
-                app_refuse_edit(mut a, if error == .NotFound { .None } else { edit.id }, "Not saved: ${error_text(error)}", path)
+                app_refuse_edit(mut a, "Not saved: ${error_text(error)}", path)
             },
         },
     }
@@ -182,7 +181,7 @@ priv fn app_tell(mut a: App, text: str) {
 priv fn app_status_line(a: App) -> str {
     if a.kept.is_empty() { return a.status.clone() }
     let more = if a.kept.len() > 1 { " (+${a.kept.len() - 1} more)" } else { "" }
-    "Unsaved text: ${a.kept[a.kept.len() - 1].path}$more  ${a.status}"
+    "Unsaved text: ${a.kept[a.kept.len() - 1]}$more  ${a.status}"
 }
 
 priv fn app_on_board_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerApi } {
@@ -245,20 +244,30 @@ priv fn app_store_edit(edit: AppEdit, draft: core.TaskDraft) -> core.Task needs 
 }
 
 /// Shows `reason` on the board, and keeps showing where the text is. `path` is empty when no file was kept.
-priv fn app_refuse_edit(mut a: App, id: Option<u64>, reason: str, path: str) {
+priv fn app_refuse_edit(mut a: App, reason: str, path: str) {
     a.screen = .Board
     if path.is_empty() { return app_tell(mut a, reason) }
-    a.kept.push(AppKeptText { id, path: path.clone() })
+    a.kept.push(path.clone())
     app_tell(mut a, "$reason (your text is in $path)")
 }
 
-/// Stops showing the kept texts of a task that has now been saved, naming the last one once more.
-priv fn app_forget_kept(mut a: App, id: Option<u64>) {
+/// Stops showing the kept files whose text has now been saved, naming the last one once more.
+/// Another text saved in the same task doesn't count: the kept one would be lost from sight.
+priv fn app_forget_kept(mut a: App, saved: core.TaskDraft) needs { std.sys.Fs } {
+    let unsaved: Vec<str> = []
     let last: Option<str> = .None
-    for text in a.kept { if text.id == id { last = .Some(text.path.clone()) } }
+    for path in a.kept {
+        if app_file_holds(path, saved) { last = .Some(path.clone()) } else { unsaved.push(path.clone()) }
+    }
     let .Some(path) = last else { return }
-    a.kept.retain { text => text.id != id }
+    a.kept = unsaved
     app_tell(mut a, "Saved (your earlier text is still in $path)")
+}
+
+/// Whether the kept file at `path` can be read and has exactly the text of `draft`.
+priv fn app_file_holds(path: str, draft: core.TaskDraft) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    (core.parse_task_file(text) ?? .None) == .Some(draft.clone())
 }
 
 priv fn app_save_board(mut a: App, edit: core.BoardEdit) needs { api.TrackerApi } {
@@ -320,13 +329,18 @@ fn AppSeen.is_new(mut s: AppSeen, move now: Result<AppData, api.Error>) -> bool 
 
 priv const APP_WATCH_EVERY_MS: i64 = 1000
 
-/// Checks once a second for changes until its scope is cancelled. It sends no data: what it read
-/// may be older than a change made on screen meanwhile, so the terminal loop reads again.
-fn app_watch(inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
+/// Checks the stored data and `status` once a second for changes until its scope is cancelled. It
+/// sends no data: what it read may be older than a change made on screen meanwhile, so the terminal
+/// loop reads again.
+fn app_watch(status: view std.sync.Mutex<str>, inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
     needs { api.TrackerApi, std.tasks.Tasks, terminal.TermWakeSys } {
     let seen = AppSeen.new()
+    let old_status = ""
     while true {
-        if seen.is_new(try app_read()) {
+        let new_status = app_current(status)
+        let status_changed = new_status != old_status
+        old_status = new_status
+        if seen.is_new(try app_read()) || status_changed {
             // A full inbox already holds a message that will be handled after this change.
             let _ = inbox.try_send(.Changed)
             let _ = waker.wake()
@@ -335,14 +349,14 @@ fn app_watch(inbox: std.sync.Channel<AppMsg>, waker: terminal.Waker)
     }
 }
 
-/// How the board ended.
-pub struct Closed {
-    terminal_worked: bool,
-    unsaved_files: Vec<str>, // kept files with text that was never saved
-}
+priv fn app_current(status: view std.sync.Mutex<str>) -> str { status.with { mut text => text.clone() } }
 
-/// Runs the board in the terminal until the user quits. `api_status` is shown on its last line.
-pub fn run(api_status: str) -> Closed
+/// Runs the board in the terminal until the user quits, and gives whether the terminal worked.
+/// `api_status` is shown on the last line and may change meanwhile.
+///
+/// At the end `report` gets the files with text that was never saved. Ctrl-C is still ignored then,
+/// so that pressing it twice doesn't end the program before they are named.
+pub fn run(api_status: view std.sync.Mutex<str>, report: |Vec<str>| -> ()) -> bool
     needs {
         api.TrackerApi, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
@@ -352,10 +366,16 @@ pub fn run(api_status: str) -> Closed
     let waker = wake.waker()
     let inbox = std.sync.Channel.new<AppMsg>(1)
     defer std.sync.Channel.release(inbox)
-    let app = App.open(api_status)
+    let app = App.open(app_current(api_status))
+
+    // Inside `tui.run` Ctrl-C is a key. Outside it, it is a signal that would end the program while an
+    // edit is being saved or before a kept file is named. Restoring SIGINT before each `tui.run`
+    // isn't enough: a Ctrl-C just before the terminal is set up, or just after, still ended the program.
+    let interrupt = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_IGN)
+    defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, interrupt) }
 
     let terminal_worked = scope {
-        let watcher = fork { app_watch(inbox, waker) }
+        let watcher = fork { app_watch(api_status, inbox, waker) }
         defer std.tasks.Task.cancel(move watcher)
         loop {
             let config = tui.RunConfig { title: "tracker", mouse: false }
@@ -363,7 +383,10 @@ pub fn run(api_status: str) -> Closed
             let status = tui.run(
                 mut rt, mut app, config, wake, inbox,
                 { mut a, mut v => a.draw(mut v) },
-                { mut a, move msg => a.on_message(msg) },
+                { mut a, move msg =>
+                    a.set_status(app_current(api_status))
+                    a.on_message(msg)
+                },
                 { mut a, ev, rx => app_on_event(mut a, ev, rx) },
             )
             if status != 0 { break false }
@@ -372,7 +395,8 @@ pub fn run(api_status: str) -> Closed
             app.finish_edit(edit, outcome)
         }
     }
-    Closed { terminal_worked, unsaved_files: app.unsaved_files() }
+    report(app.unsaved_files())
+    terminal_worked
 }
 
 /// Handles one event; a paste's text is in `input`.

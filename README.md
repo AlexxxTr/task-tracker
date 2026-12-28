@@ -48,7 +48,7 @@ cp task_tracker ~/.local/bin/tracker
 | `--db FILE` | file with the tasks |
 
 If the port is taken, `tracker` still opens the board and says `API off` on the last line;
-`tracker serve` stops with an error.
+`tracker serve` stops with an error. The last line also changes to `API off` if the API stops later.
 
 Tasks are stored in one SQLite file: `$XDG_DATA_HOME/tracker/tracker.db`, or
 `~/.local/share/tracker/tracker.db` when `XDG_DATA_HOME` isn't set. Several trackers can use the same
@@ -79,8 +79,9 @@ below it is the description, which may use Markdown. Close the editor without ch
 empty file, to change nothing.
 
 If your text can't be saved, for example because the task was changed elsewhere meanwhile, it stays
-in a temporary file. The board shows where, and `tracker` prints the path again when you quit. Many
-systems empty the temporary folder on restart, so copy the text before then.
+in a temporary file. The board shows where until you save that same text, and `tracker` prints the
+path of every such file when you quit. Many systems empty the temporary folder on restart, so copy
+the text before then.
 
 ### Changing the board
 
@@ -98,7 +99,8 @@ right where tasks in the selected column can move to.
 | `s` | save |
 | `q` | go back; asks first if something isn't saved |
 
-Nothing changes until you save. Ctrl-C quits at once and drops unsaved changes to the board.
+Nothing changes until you save. Ctrl-C quits; if something isn't saved it asks first, and a second
+Ctrl-C quits anyway.
 
 ## API
 

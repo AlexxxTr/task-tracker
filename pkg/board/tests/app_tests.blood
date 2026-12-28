@@ -300,13 +300,19 @@ test "a task changed while it was edited keeps both texts" {
             assert words.contains("changed elsewhere") && words.contains(file)
             assert words.contains("Theirs")
 
-            // The path outlives the message, until the task is saved after all.
+            // The path outlives the message, until that same text is saved after all.
             app_type(mut a, "j")
             assert app_shows(mut a, "Unsaved text: $file")
             let again = app_begin_edit(mut a, "e")
             assert again.draft.summary == "Theirs"
             a.finish_edit(again, app_test_edited("Merged", app_edited_file(dir, "again.md")?))
             assert api.TrackerApi.get_task(task.id)?.summary == "Merged"
+            assert a.unsaved_files() == [file.clone()]
+            assert app_shows(mut a, "Unsaved text: $file")
+
+            let last = app_begin_edit(mut a, "e")
+            a.finish_edit(last, .Edited { draft: app_test_draft("typed text"), path: app_edited_file(dir, "last.md")? })
+            assert api.TrackerApi.get_task(task.id)?.summary == "typed text"
             let after = app_words(mut a)
             assert after.contains("Saved") && after.contains(file)
             app_type(mut a, "j")
@@ -366,6 +372,65 @@ test "an edit that failed shows the reason and the kept file" {
             app_type(mut a, "j")
             assert app_shows(mut a, "Unsaved text: /tmp/second.md (+1 more)")
             assert a.unsaved_files() == ["/tmp/kept.md", "/tmp/second.md"]
+        }
+    }
+}
+
+test "kept texts stay reported when another task is saved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let task = api.TrackerApi.create_task(app_test_draft("Doomed"))?
+            let a = App.open("")
+            let edit = app_begin_edit(mut a, "e")
+            api.TrackerApi.delete_task(task.id)?
+            let deleted = app_edited_file(dir, "deleted.md")?
+            a.finish_edit(edit, app_test_edited("Mine", deleted))
+            let create = app_begin_edit(mut a, "o")
+            let invalid = dir.join("invalid.md")?
+            std.sys.write_text(invalid, "\nNo summary")?
+            a.finish_edit(create, .Failed { reason: "The first line must be the summary", path: invalid.clone() })
+
+            let other = app_begin_edit(mut a, "o")
+            a.finish_edit(other, app_test_edited("Unrelated", app_edited_file(dir, "other.md")?))
+            assert api.TrackerApi.list_tasks()?.len() == 1
+            assert a.unsaved_files() == [deleted, invalid.clone()]
+            // Only the start: the long path of a test folder leaves no room for the rest.
+            assert app_words(mut a).contains("Unsaved text: $invalid (+")
+
+            // Saving one of them, here as a new task, leaves the other.
+            let again = app_begin_edit(mut a, "o")
+            a.finish_edit(again, .Edited { draft: app_test_draft("typed text"), path: app_edited_file(dir, "again.md")? })
+            assert a.unsaved_files() == [invalid]
+        }
+    }
+}
+
+test "the last line shows the newest API status" {
+    provide { std.sys.Host, AppBrokenTracker } {
+        let a = App.open("API :8080")
+        a.set_status("API off: broken")
+        app_type(mut a, "j")
+        assert app_shows(mut a, "API off: broken") && !app_shows(mut a, "API :8080")
+    }
+}
+
+test "Ctrl-C on the setup screen asks about unsaved changes first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            let a = App.open("")
+            app_type(mut a, ":board\nJ")
+            assert a.on_key(ctrl_c) == .Redraw
+            assert app_shows(mut a, "Discard changes? y/n")
+            assert a.on_key(ctrl_c) == .None
         }
     }
 }
@@ -573,11 +638,15 @@ test "the watcher announces changes until it is cancelled" {
         defer std.sync.Channel.release(inbox)
         provide { store.Sqlite(path) } {
             let waker = wake.waker()
+            let status = std.sync.Mutex.new("API :8080")
+            defer { let _ = std.sync.Mutex.into_inner(move status) }
             scope {
-                let watcher = fork { app_watch(inbox, waker) }
+                let watcher = fork { app_watch(status, inbox, waker) }
                 defer std.tasks.Task.cancel(move watcher)
                 let _ = inbox.recv()?
                 let _ = api.TrackerApi.create_task(app_test_draft("New"))?
+                let _ = inbox.recv()?
+                status.with { mut text => text = "API off: broken" }
                 let _ = inbox.recv()?
             }
         }
