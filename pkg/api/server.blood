@@ -1,0 +1,108 @@
+namespace api
+
+@derive(std.Json)
+priv struct ErrorBody { error: str }
+
+/// Serves the tracker on `listener` until the task scope around it is cancelled.
+pub fn serve(listener: std.os.Fd)
+    needs { TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { JsonErrors, LocalOnly } {
+        try {
+            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            conflict => fail route_error(conflict),
+        }
+    }
+}
+
+/// Like [[serve]], but also stops on Ctrl-C or SIGTERM, letting open requests finish.
+pub fn serve_on_signals(listener: std.os.Fd)
+    needs { TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide { JsonErrors, LocalOnly } {
+        try {
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            conflict => fail route_error(conflict),
+        }
+    }
+}
+
+priv fn route_error(conflict: http.RouteConflict) -> std.sys.IoError {
+    std.sys.io(.Invalid, "API routes: $conflict")
+}
+
+/// The generated app, with every error answered as `{"error": "<reason>"}`. On its own that app
+/// answers a failed call with only the status text.
+priv layer JsonErrors: http.App needs { TrackerApi } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = TrackerApi.Http.Routes.register(mut b, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let refusal = std.sync.Mutex.new<Option<str>>(.None)
+        let answer = provide { NotingRefusal(refusal), TrackerApi.Http.App } { http.App.handle(mut req) }
+        let reason = std.sync.Mutex.into_inner(move refusal)
+        if answer.status < 400 { return answer }
+        let refused = error_response(answer.status, reason ?? request_problem(answer))
+        refused.headers = answer.headers
+        refused
+    }
+}
+
+priv fn error_response(status: u16, reason: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: reason.clone() })
+}
+
+/// Why the generated app itself refused a request: what is wrong with its JSON, or the status text.
+priv fn request_problem(answer: http.Response) -> str {
+    if answer.body is .Text(text) && answer.content_type == http.PROBLEM_MEDIA_TYPE {
+        if (try std.json.decode<http.ProblemDetails>(text)) is .Ok(problem) { return problem.detail.clone() }
+    }
+    http.reason(answer.status)
+}
+
+/// Passes every call on and keeps the reason of a failed one in `refusal`, which belongs to one request.
+priv layer NotingRefusal(refusal: view std.sync.Mutex<Option<str>>): TrackerApi needs { TrackerApi } {
+    fn list_tasks() -> Vec<core.Task> fails { Error } { noted(refusal, try TrackerApi.list_tasks())? }
+    fn get_task(id: u64) -> core.Task fails { Error } { noted(refusal, try TrackerApi.get_task(id))? }
+    fn create_task(draft: core.TaskDraft) -> core.Task fails { Error } {
+        noted(refusal, try TrackerApi.create_task(draft))?
+    }
+    fn edit_task(id: u64, edit: core.TaskEdit) -> core.Task fails { Error } {
+        noted(refusal, try TrackerApi.edit_task(id, edit))?
+    }
+    fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { Error } {
+        noted(refusal, try TrackerApi.move_task(id, target))?
+    }
+    fn delete_task(id: u64) fails { Error } { noted(refusal, try TrackerApi.delete_task(id))? }
+    fn get_board() -> core.Board fails { Error } { noted(refusal, try TrackerApi.get_board())? }
+    fn replace_board(edit: core.BoardEdit) -> core.Board fails { Error } {
+        noted(refusal, try TrackerApi.replace_board(edit))?
+    }
+}
+
+priv fn noted<T>(refusal: std.sync.Mutex<Option<str>>, move result: Result<T, Error>) -> T fails { Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => {
+            refusal.with { mut r => r = .Some(public_reason(error)) }
+            fail error
+        },
+    }
+}
+
+priv fn public_reason(error: Error) -> str {
+    match error {
+        Error.NotFound => "There is no such task",
+        Error.Conflict => "It changed meanwhile; read it again",
+        Error.ColumnInUse { name } => "Column $name still has tasks",
+        Error.MoveRefused { reason } | Error.Invalid { reason } => reason.clone(),
+        Error.Unavailable { reason } => if names_a_path(reason) { "The storage is unavailable" } else { reason.clone() },
+    }
+}
+
+priv fn names_a_path(reason: str) -> bool { reason.contains("/") || reason.contains("\\") }

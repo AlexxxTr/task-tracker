@@ -1,0 +1,89 @@
+namespace api
+
+priv fn status_for_host(host: str) -> u16 {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        http.call_req(http.TestReq.get("/board").header("Host", host)).status
+    }
+}
+
+priv fn status_for_origin(origin: str) -> u16 {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        http.call_req(http.TestReq.get("/board").header("Origin", origin)).status
+    }
+}
+
+priv fn raw_status(head: str) -> u16 {
+    provide { FakeTracker, JsonErrors, LocalOnly } { http.call_raw(head, http.Config {}).status }
+}
+
+test "a local Host passes with any port" {
+    for host in ["localhost", "LocalHost", "127.0.0.1", "[::1]", "localhost:8080", "127.0.0.1:1", "[::1]:65535"] {
+        std.test.assert_eq(host, status_for_host(host), 200)
+    }
+}
+
+test "another Host is refused" {
+    for host in [
+        "evil.com", "evil.com:8080", "localhost.evil.com", "127.0.0.1.evil.com", "evil-localhost", "localhost.",
+        "127.0.0.2", "0.0.0.0", "127.1", "2130706433", "[::]", "[::2]", "[::ffff:127.0.0.1]",
+    ] {
+        std.test.assert_eq(host, status_for_host(host), 403)
+    }
+}
+
+test "a missing Host is refused" {
+    assert raw_status("GET /board HTTP/1.0\r\n\r\n") == 403
+}
+
+test "a foreign host in an absolute target is refused, whatever Host says" {
+    assert raw_status("GET http://evil.com/board HTTP/1.1\r\nHost: localhost\r\n\r\n") == 403
+}
+
+test "a local Origin passes with any port" {
+    for origin in [
+        "http://localhost", "https://localhost", "http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]:8080",
+    ] {
+        std.test.assert_eq(origin, status_for_origin(origin), 200)
+    }
+}
+
+test "another Origin is refused" {
+    for origin in [
+        "null", "", "localhost", "http://", "https://evil.com", "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com", "http://evil.com#localhost", "http://evil.com/localhost",
+        "http://evil.com?http://localhost", "http://localhost@evil.com", "http://localhost:80@evil.com",
+        "http://user@localhost", "http://localhost/", "http://localhost:", "http://localhost:80a",
+        "http://localhost:99999", "http://localhost, http://evil.com", "file://localhost", "evil://localhost",
+        "http://localhost\\evil.com",
+    ] {
+        std.test.assert_eq(origin, status_for_origin(origin), 403)
+    }
+}
+
+test "an Origin that isn't text is refused" {
+    let head = std.bytes.Bytes.new()
+    head.push_str("GET /board HTTP/1.1\r\nHost: localhost\r\nOrigin: http://")
+    head.push_byte(0xff)
+    head.push_str("\r\n\r\n")
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        assert http.call_raw(head, http.Config {}).status == 403
+    }
+}
+
+test "unknown routes and wrong methods are guarded too" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        assert http.call_req(http.TestReq.get("/nope").header("Host", "evil.com")).status == 403
+        assert http.call_req(http.TestReq.patch("/board").header("Origin", "https://evil.com")).status == 403
+        assert http.call_req(http.TestReq.options("/tasks").header("Origin", "https://evil.com")).status == 403
+    }
+}
+
+test "a refused request changes nothing and says why" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        let draft = core.TaskDraft { summary: "Planted", description: "" }
+        let answer = http.call_req(http.TestReq.post("/tasks").json(draft).header("Origin", "https://evil.com"))
+        assert answer.status == 403
+        assert answer.body_text()? == r#"{"error":"Only this computer may use this API"}"#
+        assert TrackerApi.list_tasks()?.is_empty()
+    }
+}
