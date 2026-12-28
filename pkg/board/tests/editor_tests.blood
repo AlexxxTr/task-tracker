@@ -1,0 +1,223 @@
+namespace board
+
+fn editor_draft() -> core.TaskDraft {
+    core.TaskDraft { summary: "Fix login", description: "Steps:\n- one\n" }
+}
+
+/// Runs `edit_in_editor` with a shell script as the editor. The script gets the file as `$1`.
+/// Temporary files go in `$root/my files`.
+fn editor_run(root: str, script: str) -> EditOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$root/editor.sh", script)?
+    editor_run_command(root, "/bin/sh '$root/editor.sh'")?
+}
+
+fn editor_run_command(root: str, command: str) -> EditOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$root/my files")?
+    let env = std.sys.EnvMap.from([("VISUAL", command.clone()), ("TMPDIR", "$root/my files")])?
+    provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft()) }
+}
+
+fn editor_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("$root/my files")?.map { entry => "$root/my files/${entry.name}" }
+}
+
+fn editor_edited(outcome: EditOutcome) -> Option<core.TaskDraft> {
+    if outcome is .Edited { draft, .. } { .Some(draft.clone()) } else { .None }
+}
+
+fn editor_words(command: str) -> Vec<str> { editor_command(.Some(command.clone()), .None) }
+
+test "the editor is VISUAL, then EDITOR, then vi" {
+    assert editor_command(.Some("nvim"), .Some("nano")) == ["nvim"]
+    assert editor_command(.None, .Some("nano")) == ["nano"]
+    assert editor_command(.None, .None) == ["vi"]
+}
+
+test "a blank editor variable counts as unset" {
+    assert editor_command(.Some(""), .Some("nano")) == ["nano"]
+    assert editor_command(.Some(" \t"), .Some("nano")) == ["nano"]
+    assert editor_command(.Some("''"), .Some("nano")) == ["nano"]
+    assert editor_command(.Some(""), .Some("  ")) == ["vi"]
+}
+
+test "an editor command is split into arguments" {
+    assert editor_words("code --wait") == ["code", "--wait"]
+    assert editor_words("  code \t --wait ") == ["code", "--wait"]
+    assert editor_words("'/opt/my editor/ed' --title \"two words\"") == ["/opt/my editor/ed", "--title", "two words"]
+    assert editor_words("ed --name='a b'c ''") == ["ed", "--name=a bc", ""]
+    assert editor_words("/opt/éditeur 'é à'") == ["/opt/éditeur", "é à"]
+}
+
+test "a backslash quotes a character in an editor command" {
+    assert editor_words(r#"/opt/my\ editor a\\b"#) == ["/opt/my editor", r#"a\b"#]
+    assert editor_words(r#"ed "say \"hi\"" "a\b" 'c\d'"#) == ["ed", "say \"hi\"", r#"a\b"#, r#"c\d"#]
+}
+
+test "an unfinished quote or backslash in an editor command doesn't trap" {
+    assert editor_words("ed 'a b") == ["ed", "a b"]
+    assert editor_words("ed a\\") == ["ed", "a\\"]
+}
+
+test "an edit gives the new draft and keeps the file" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outcome = editor_run(dir.path(), r#"printf 'New summary\n\nNew text\n' > "$1""#)?
+        let files = editor_files(dir.path())?
+        assert files.len() == 1
+        assert outcome == .Edited {
+            draft: core.TaskDraft { summary: "New summary", description: "New text\n" },
+            path: files[0].clone(),
+        }
+        discard_edit(files[0])
+        assert editor_files(dir.path())?.is_empty()
+        discard_edit(files[0])
+    }
+}
+
+test "an editor may save by replacing the file" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outcome = editor_run(dir.path(), r#"printf 'Replaced\n' > "$1.new" && mv "$1.new" "$1""#)?
+        assert editor_edited(outcome) == .Some(core.TaskDraft { summary: "Replaced", description: "" })
+    }
+}
+
+test "the editor gets the draft in a private markdown file, as its only argument" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = r#"
+            here=$(dirname "$0")
+            printf '%s|%s' "$#" "$1" > "$here/arguments"
+            cp "$1" "$here/content"
+            ls -l "$1" | cut -c1-10 > "$here/mode"
+        "#
+        assert editor_run(root, script)? == .Unchanged
+        let arguments = std.sys.Fs.read_text("$root/arguments")?
+        assert arguments.starts_with("1|$root/my files/")
+        assert arguments.ends_with(".md")
+        assert std.sys.Fs.read_text("$root/content")? == core.format_task_file(editor_draft())
+        assert std.sys.Fs.read_text("$root/mode")? == "-rw-------\n"
+    }
+}
+
+test "an unchanged, emptied or blank file changes nothing and is removed" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for script in ["exit 0", r#": > "$1""#, r#"printf ' \r\n\t\n\n' > "$1""#] {
+            assert editor_run(dir.path(), script)? == .Unchanged
+            assert editor_files(dir.path())?.is_empty()
+        }
+    }
+}
+
+test "changing only the line endings counts as an edit" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outcome = editor_run(dir.path(), r#"printf 'Fix login\r\n\r\nSteps:\r\n- one\r\n' > "$1""#)?
+        assert editor_edited(outcome) == .Some(editor_draft())
+    }
+}
+
+test "a missing editor is reported and leaves no file" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outcome = editor_run_command(dir.path(), "/no/such/editor --wait")?
+        assert outcome == .Failed { reason: "Can't start /no/such/editor: No such file or directory", path: "" }
+        assert editor_files(dir.path())?.is_empty()
+    }
+}
+
+test "a failing editor that changed nothing leaves no file" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert editor_run(dir.path(), "exit 3")? == .Failed { reason: "The editor exited with status 3", path: "" }
+        assert editor_run(dir.path(), "kill -KILL $$$$")? == .Failed { reason: "The editor was ended by signal 9", path: "" }
+        assert editor_files(dir.path())?.is_empty()
+    }
+}
+
+test "a failing editor that changed the text keeps the file" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (ending, reason) in [
+            ("exit 3", "The editor exited with status 3"),
+            ("kill -KILL $$$$", "The editor was ended by signal 9"),
+        ] {
+            let outcome = editor_run(dir.path(), "printf 'Typed text' > \"$$1\"; $ending")?
+            let files = editor_files(dir.path())?
+            assert files.len() == 1
+            assert outcome == .Failed { reason: reason.clone(), path: files[0].clone() }
+            assert std.sys.Fs.read_text(files[0])? == "Typed text"
+            discard_edit(files[0])
+        }
+    }
+}
+
+test "text that can't be read as a task is refused and kept" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (script, reason) in [
+            (r#"printf 'Caf\351\n' > "$1""#, "The file isn't valid UTF-8"),
+            (r#"printf '\nText below\n' > "$1""#, "The first line must be the summary"),
+        ] {
+            let outcome = editor_run(dir.path(), script)?
+            let files = editor_files(dir.path())?
+            assert files.len() == 1
+            assert outcome == .Failed { reason: reason.clone(), path: files[0].clone() }
+            discard_edit(files[0])
+        }
+    }
+}
+
+test "a file the editor deleted is reported without a path" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outcome = editor_run(dir.path(), r#"rm "$1""#)?
+        assert outcome == .Failed { reason: "Can't read the edited file: No such file or directory", path: "" }
+    }
+}
+
+test "a temporary folder that can't be written to is reported" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let env = std.sys.EnvMap.from([("VISUAL", "true"), ("TMPDIR", "/no/such/folder")])?
+        let outcome = provide { std.sys.Env.Fixed(move env) } { edit_in_editor(editor_draft()) }
+        assert outcome == .Failed { reason: "Can't create the file to edit: No such file or directory", path: "" }
+    }
+}
+
+test "Ctrl-C while the editor is open doesn't end the caller" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+        let started = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move started)
+        let finished = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move finished)
+        let script = r#"kill -INT "$PPID"; sleep 0.2; printf 'Typed text' > "$1""#
+        let outcome = scope {
+            // Like the HTTP server: a second thread that could receive the signal.
+            let background = fork { started.notify_all(); finished.wait_timeout(30_000_000_000) }
+            assert started.wait_timeout(5_000_000_000)
+            let ran = editor_run(dir.path(), script) ?? .Unchanged
+            finished.notify_all()
+            let _ = std.tasks.Task.join_ok(move background)
+            ran
+        }
+        assert editor_edited(outcome) == .Some(core.TaskDraft { summary: "Typed text", description: "" })
+        assert std.sys.ProcSys.signal(std.os.SIGINT, original) == std.os.SIG_DFL
+    }
+}

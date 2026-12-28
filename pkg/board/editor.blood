@@ -1,0 +1,153 @@
+namespace board
+
+@derive(Eq, Show)
+pub enum EditOutcome {
+    Unchanged,
+    Edited { draft: core.TaskDraft, path: str },
+    Failed { reason: str, path: str }, // `path` is empty unless the edited file was kept
+}
+
+/// The editor to run, split into arguments: `$VISUAL`, then `$EDITOR`, then `vi`.
+pub fn editor_command(visual: Option<str>, editor: Option<str>) -> Vec<str> {
+    for setting in [visual.clone(), editor.clone()] {
+        let words = editor_split(setting ?? "")
+        if !words.is_empty() && !words[0].is_empty() { return words }
+    }
+    ["vi"]
+}
+
+/// Opens `initial` in the user's editor and waits until it closes. An edited file stays on disk
+/// until `discard_edit`, so nothing typed is lost when saving the task fails.
+pub fn edit_in_editor(initial: core.TaskDraft) -> EditOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random } {
+    let original = core.format_task_file(initial)
+    let path = try { editor_create_file(original)? } catch {
+        std.sys.IoError { kind, .. } => return editor_failed("Can't create the file to edit: ${kind.message()}", ""),
+        std.os.Errno { code } => return editor_failed("Can't name the file to edit: error $code", ""),
+    }
+
+    let command = editor_command(std.sys.Env.var("VISUAL"), std.sys.Env.var("EDITOR"))
+    let problem = editor_run_program(command, path)
+    let edited = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let kept = if kind is .NotFound { "" } else { path }
+            return editor_failed(problem ?? "Can't read the edited file: ${kind.message()}", kept)
+        },
+    }
+
+    if edited == std.bytes.of_str(original) {
+        discard_edit(path)
+        return if problem is .Some(reason) { editor_failed(reason, "") } else { .Unchanged }
+    }
+    if problem is .Some(reason) { return editor_failed(reason, path) }
+    editor_read_draft(move edited, path)
+}
+
+/// Deletes the file of an edit once its text is saved.
+pub fn discard_edit(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+priv fn editor_failed(reason: str, path: str) -> EditOutcome {
+    .Failed { reason: reason.clone(), path: path.clone() }
+}
+
+priv fn editor_read_draft(move edited: Vec<u8>, path: str) -> EditOutcome needs { std.sys.Fs } {
+    let parsed = try {
+        let text = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move edited))?
+        core.parse_task_file(text)?
+    } catch {
+        std.Malformed { .. } => return editor_failed("The file isn't valid UTF-8", path),
+        core.Invalid { reason } => return editor_failed(reason, path),
+    }
+    let .Some(draft) = parsed else {
+        discard_edit(path)
+        return .Unchanged
+    }
+    .Edited { draft, path: path.clone() }
+}
+
+/// Writes `text` to a new file only its owner can read, under a name others can't guess.
+priv fn editor_create_file(text: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let name = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let path = std.path.join(std.sys.temp_dir(), "tracker-$name.md")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    errdefer discard_edit(path)
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, text)?
+    path.clone()
+}
+
+/// Runs the editor on the file at `path` and waits for it. Returns what went wrong, if anything.
+priv fn editor_run_program(command: Vec<str>, path: str) -> Option<str>
+    needs { std.sys.Process, std.sys.ProcSys } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in command { argv.push(editor_bytes(word)) }
+    argv.push(editor_bytes(path))
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = try { editor_wait(std.sys.RawCommand.new(move argv), options)? } catch {
+        std.sys.IoError { kind, .. } => return .Some("Can't start ${command[0]}: ${kind.message()}"),
+    }
+    match exit {
+        .Code { code: 0 } => .None,
+        .Code { code } => .Some("The editor exited with status $code"),
+        .Signal { number } => .Some("The editor was ended by signal $number"),
+        .Unknown => .Some("Can't tell how the editor ended"),
+    }
+}
+
+/// Runs `command` in the terminal's foreground process group with SIGINT ignored, because Ctrl-C
+/// signals the whole group. `std.sys.Signals` isn't enough: on Linux it only shields its own
+/// thread, so the signal would end the program through the HTTP server's thread. The editor starts with
+/// SIGINT ignored too, unless it sets its own handler as terminal editors do.
+priv fn editor_wait(command: std.sys.RawCommand, options: std.sys.SpawnOptions) -> std.sys.Exit
+    needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let previous = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_IGN)
+    defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, previous) }
+    std.sys.run_raw_inherit(command, options)?
+}
+
+priv fn editor_bytes(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes
+}
+
+/// Splits a command into words like a shell does, but expands nothing.
+priv fn editor_split(command: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let in_word = false
+    let quote: Option<u32> = .None
+    let escaped = false
+    for c: u32 in command.chars() {
+        if escaped {
+            // In double quotes a backslash only quotes these characters.
+            if quote is .Some(_) && !(c == '"' || c == '\\' || c == '$' || c == '`') { word.push("\\") }
+            word.push_char(std.text.Char(c))
+            escaped = false
+        } else if c == '\\' && quote != .Some('\'') {
+            escaped = true
+            in_word = true
+        } else if quote is .Some(end) {
+            if c == end { quote = .None } else { word.push_char(std.text.Char(c)) }
+        } else if c == '"' || c == '\'' {
+            quote = .Some(c)
+            in_word = true
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if in_word { words.push(std.mem.take(mut word)) }
+            in_word = false
+        } else {
+            word.push_char(std.text.Char(c))
+            in_word = true
+        }
+    }
+    if escaped { word.push("\\") }
+    if in_word { words.push(move word) }
+    words
+}
