@@ -1,0 +1,71 @@
+namespace core
+
+pub fn default_board() -> Board {
+    Board {
+        version: 1,
+        columns: [
+            Column { id: "todo", name: "Todo", next: ["doing"] },
+            Column { id: "doing", name: "Doing", next: ["done", "todo"] },
+            Column { id: "done", name: "Done", next: ["doing"] },
+        ],
+    }
+}
+
+pub fn validate_columns(columns: Vec<Column>) fails { Invalid } {
+    if columns.is_empty() { fail Invalid { reason: "A board needs at least one column" } }
+
+    let names: Map<str, str> = Map.new<str, str>()
+    for column in columns {
+        if is_blank(column.name) { fail Invalid { reason: "A column name can't be empty" } }
+        if has_line_break(column.name) { fail Invalid { reason: "A column name must be one line" } }
+        if column.id.is_empty() { fail Invalid { reason: "Column ${column.name} has an empty id" } }
+        if names.contains(column.id) { fail Invalid { reason: "Two columns have the id ${column.id}" } }
+        names.insert(column.id.clone(), column.name.clone())
+    }
+
+    for column in columns {
+        let seen: Set<str> = Set.new<str>()
+        for next in column.next {
+            let .Some(next_name) = names.lookup(next) else {
+                fail Invalid { reason: "${column.name} moves to an unknown column $next" }
+            }
+            if next == column.id { fail Invalid { reason: "${column.name} can't move to itself" } }
+            if !seen.insert(next.clone()) {
+                fail Invalid { reason: "${column.name} lists the move to $next_name twice" }
+            }
+        }
+    }
+}
+
+pub fn validate_summary(summary: str) fails { Invalid } {
+    if is_blank(summary) { fail Invalid { reason: "The summary can't be empty" } }
+    if has_line_break(summary) { fail Invalid { reason: "The summary must be one line" } }
+}
+
+/// The ids of the columns a task in `from` may move to; none when `from` is unknown.
+pub fn allowed_moves(board: Board, from: str) -> Vec<str> {
+    for column in board.columns {
+        if column.id == from { return column.next.clone() }
+    }
+    []
+}
+
+pub fn check_move(board: Board, from: str, to: str) fails { MoveRefused } {
+    let from_name = column_name(board, from)?
+    let to_name = column_name(board, to)?
+    if from == to { fail MoveRefused { reason: "The task is already in $to_name" } }
+    if !allowed_moves(board, from).contains(to) {
+        fail MoveRefused { reason: "$from_name can't move to $to_name" }
+    }
+}
+
+priv fn column_name(board: Board, id: str) -> str fails { MoveRefused } {
+    for column in board.columns {
+        if column.id == id { return column.name.clone() }
+    }
+    fail MoveRefused { reason: "There is no column $id" }
+}
+
+priv fn is_blank(text: str) -> bool { text.trim().is_empty() }
+
+priv fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }

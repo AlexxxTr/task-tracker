@@ -1,0 +1,19 @@
+namespace core
+
+/// The text to open in an editor: the summary, a blank line, then the description.
+pub fn format_task_file(draft: TaskDraft) -> str { "${draft.summary}\n\n${draft.description}" }
+
+/// Reads an edited task file. A blank file gives `.None`. CRLF line endings become LF.
+pub fn parse_task_file(text: str) -> Option<TaskDraft> fails { Invalid } {
+    if is_blank(text) { return .None }
+    let unix = text.replace("\r\n", "\n")
+    let summary_end = unix.find("\n") ?? unix.len()
+    let summary = unix[0..summary_end].clone()
+    if is_blank(summary) { fail Invalid { reason: "The first line must be the summary" } }
+    validate_summary(summary)?
+
+    let rest = unix[summary_end..unix.len()]
+    let after_summary = if rest.starts_with("\n") { rest[1..rest.len()] } else { rest }
+    let description = if after_summary.starts_with("\n") { after_summary[1..after_summary.len()] } else { after_summary }
+    .Some(TaskDraft { summary, description: description.clone() })
+}

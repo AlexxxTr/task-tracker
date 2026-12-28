@@ -1,0 +1,98 @@
+namespace core
+
+fn column(id: str, name: str, next: Vec<str>) -> Column {
+    Column { id: id.clone(), name: name.clone(), next: next.clone() }
+}
+
+/// The reason `validate_columns` gives, or "" when it accepts the columns.
+fn columns_refusal(columns: Vec<Column>) -> str {
+    try { validate_columns(columns)?; "" } catch { Invalid { reason } => reason }
+}
+
+fn summary_refusal(summary: str) -> str {
+    try { validate_summary(summary)?; "" } catch { Invalid { reason } => reason }
+}
+
+fn move_refusal(from: str, to: str) -> str {
+    try { check_move(default_board(), from, to)?; "" } catch { MoveRefused { reason } => reason }
+}
+
+test "the default board goes from Todo to Doing to Done and back" {
+    let board = default_board()
+    assert board.version == 1
+    assert board.columns == [
+        column("todo", "Todo", ["doing"]),
+        column("doing", "Doing", ["done", "todo"]),
+        column("done", "Done", ["doing"]),
+    ]
+    validate_columns(board.columns)?
+}
+
+test "allowed moves are the next columns, in order" {
+    let board = default_board()
+    assert allowed_moves(board, "doing") == ["done", "todo"]
+    assert allowed_moves(board, "todo") == ["doing"]
+    assert allowed_moves(board, "nowhere").is_empty()
+}
+
+test "a listed move passes" {
+    check_move(default_board(), "todo", "doing")?
+    check_move(default_board(), "doing", "todo")?
+}
+
+test "an unlisted move is refused by column name" {
+    assert move_refusal("todo", "done") == "Todo can't move to Done"
+}
+
+test "a move to the same column is refused" {
+    assert move_refusal("todo", "todo") == "The task is already in Todo"
+}
+
+test "a move from or to an unknown column is refused" {
+    assert move_refusal("todo", "review") == "There is no column review"
+    assert move_refusal("review", "todo") == "There is no column review"
+    assert move_refusal("review", "review") == "There is no column review"
+}
+
+test "one column without moves is a valid board" {
+    validate_columns([column("only", "Only", [])])?
+}
+
+test "columns with the same name are allowed" {
+    validate_columns([column("a", "Same", ["b"]), column("b", "Same", [])])?
+}
+
+test "a board without columns is refused" {
+    assert columns_refusal([]) == "A board needs at least one column"
+}
+
+test "a duplicate or empty column id is refused" {
+    assert columns_refusal([column("a", "One", []), column("a", "Two", [])]) == "Two columns have the id a"
+    assert columns_refusal([column("", "One", [])]) == "Column One has an empty id"
+}
+
+test "a blank column name is refused" {
+    assert columns_refusal([column("a", "", [])]) == "A column name can't be empty"
+    assert columns_refusal([column("a", " \t", [])]) == "A column name can't be empty"
+}
+
+test "a line break in a column name is refused" {
+    assert columns_refusal([column("a", "One\nTwo", [])]) == "A column name must be one line"
+    assert columns_refusal([column("a", "One\rTwo", [])]) == "A column name must be one line"
+}
+
+test "a move to an unknown column, itself or twice to the same column is refused" {
+    assert columns_refusal([column("a", "One", ["b"])]) == "One moves to an unknown column b"
+    assert columns_refusal([column("a", "One", ["a"])]) == "One can't move to itself"
+    assert columns_refusal([column("a", "One", ["b", "b"]), column("b", "Two", [])]) == "One lists the move to Two twice"
+}
+
+test "a summary is one line with text" {
+    validate_summary("Fix login")?
+    validate_summary("Réparer 登录 🔑")?
+    assert summary_refusal("") == "The summary can't be empty"
+    assert summary_refusal(" \t ") == "The summary can't be empty"
+    assert summary_refusal("Fix\nlogin") == "The summary must be one line"
+    assert summary_refusal("Fix\rlogin") == "The summary must be one line"
+    assert summary_refusal("Fix login\n") == "The summary must be one line"
+}

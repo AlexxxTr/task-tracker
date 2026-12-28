@@ -1,0 +1,59 @@
+namespace core
+
+@derive(std.Json, Eq, Show)
+pub struct Column {
+    id: str,
+    name: str,
+    next: Vec<str>, // ids of the columns a task may move to
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Board {
+    version: u64,
+    columns: Vec<Column>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardEdit {
+    version: u64, // the board version the edit started from
+    columns: Vec<Column>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    id: u64,
+    summary: str,
+    description: str,
+    column: str,
+    version: u64,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskDraft {
+    summary: str,
+    description: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskEdit {
+    version: u64, // the task version the edit started from
+    summary: str,
+    description: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MoveTo {
+    column: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Invalid {
+    reason: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MoveRefused {
+    reason: str,
+}

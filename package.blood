@@ -2,8 +2,12 @@ Package {
     name: "task_tracker"
     version: "0.1.0"
     entry: "task_tracker.main"
+    ffi: Ffi {}
     deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, 
+        Dep { name: "core", source: .Path { path: "./pkg/core" }, caps: [] }
         Dep { name: "api", source: .Path { path: "./pkg/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "store", source: .Path { path: "./pkg/store" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "board", source: .Path { path: "./pkg/board" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Tty], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

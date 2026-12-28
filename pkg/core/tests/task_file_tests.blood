@@ -1,0 +1,61 @@
+namespace core
+
+fn draft(summary: str, description: str) -> TaskDraft {
+    TaskDraft { summary: summary.clone(), description: description.clone() }
+}
+
+/// The reason `parse_task_file` gives, or "" when it reads the text.
+fn file_refusal(text: str) -> str {
+    try { let _ = parse_task_file(text)?; "" } catch { Invalid { reason } => reason }
+}
+
+test "the first line is the summary and the rest is the description" {
+    assert parse_task_file("Fix login\n\nSteps:\n- one\n")? == .Some(draft("Fix login", "Steps:\n- one\n"))
+}
+
+test "the blank line after the summary is optional" {
+    assert parse_task_file("Fix login\nSteps:\n- one\n")? == .Some(draft("Fix login", "Steps:\n- one\n"))
+}
+
+test "CRLF line endings are read as line feeds" {
+    assert parse_task_file("Fix login\r\n\r\nSteps:\r\n- one\r\n")? == .Some(draft("Fix login", "Steps:\n- one\n"))
+}
+
+test "a file can hold only a summary" {
+    assert parse_task_file("Fix login")? == .Some(draft("Fix login", ""))
+    assert parse_task_file("Fix login\n")? == .Some(draft("Fix login", ""))
+    assert parse_task_file("Fix login\n\n")? == .Some(draft("Fix login", ""))
+}
+
+test "a blank file holds no task" {
+    assert parse_task_file("")? == .None
+    assert parse_task_file("\n")? == .None
+    assert parse_task_file(" \t\r\n\n  \r\n")? == .None
+}
+
+test "text below a blank first line is refused" {
+    assert file_refusal("\nFix login\n") == "The first line must be the summary"
+    assert file_refusal(" \r\nFix login\r\n") == "The first line must be the summary"
+}
+
+test "a stray carriage return in the summary is refused" {
+    assert file_refusal("Fix\rlogin\n") == "The summary must be one line"
+}
+
+test "a formatted draft has a blank line after the summary" {
+    assert format_task_file(draft("Fix login", "Steps:\n")) == "Fix login\n\nSteps:\n"
+}
+
+test "a formatted draft reads back unchanged" {
+    let drafts = [
+        draft("Fix login", ""),
+        draft("Fix login", "Steps:\n- one\n"),
+        draft("Fix login", "no line feed at the end"),
+        draft("Fix login", "\nstarts with a blank line"),
+        draft("Fix login", "\n\n"),
+        draft("Réparer 登录 🔑", "Étapes :\n- 一 👩‍💻\n"),
+    ]
+    for d in drafts {
+        assert parse_task_file(format_task_file(d))? == .Some(d.clone())
+    }
+}

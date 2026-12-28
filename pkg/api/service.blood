@@ -1,0 +1,53 @@
+namespace api
+
+@derive(std.Json, Eq, Show)
+pub enum Error {
+    NotFound,
+    MoveRefused { reason: str },
+    Conflict, // the task or board changed since the version being edited
+    ColumnInUse { name: str }, // the removed column's name; it still has tasks
+    Invalid { reason: str },
+    Unavailable { reason: str },
+}
+
+impl http.Status for Error {
+    fn status(e: Self) -> u16 {
+        match e {
+            Error.NotFound => 404,
+            Error.MoveRefused { .. } | Error.Conflict | Error.ColumnInUse { .. } => 409,
+            Error.Invalid { .. } => 422,
+            Error.Unavailable { .. } => 503,
+        }
+    }
+}
+
+@derive(http.Api)
+pub service TrackerApi {
+    @http.get(path: "/tasks")
+    fn list_tasks() -> Vec<core.Task> fails { Error }
+
+    @http.get(path: "/tasks/{id}")
+    fn get_task(id: u64) -> core.Task fails { Error }
+
+    @http.post(path: "/tasks", status: 201)
+    @http.body(draft)
+    fn create_task(draft: core.TaskDraft) -> core.Task fails { Error }
+
+    @http.put(path: "/tasks/{id}")
+    @http.body(edit)
+    fn edit_task(id: u64, edit: core.TaskEdit) -> core.Task fails { Error }
+
+    @http.post(path: "/tasks/{id}/move")
+    @http.body(target)
+    fn move_task(id: u64, target: core.MoveTo) -> core.Task fails { Error }
+
+    @http.delete(path: "/tasks/{id}")
+    fn delete_task(id: u64) fails { Error }
+
+    @http.get(path: "/board")
+    fn get_board() -> core.Board fails { Error }
+
+    @http.put(path: "/board")
+    @http.body(edit)
+    fn replace_board(edit: core.BoardEdit) -> core.Board fails { Error }
+}

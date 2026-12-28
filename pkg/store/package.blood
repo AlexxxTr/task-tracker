@@ -1,0 +1,11 @@
+Package {
+    name: "store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "api", source: .Path { path: "../api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
