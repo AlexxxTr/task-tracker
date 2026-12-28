@@ -1,7 +1,7 @@
 # Task Tracker
 
 A task board for the terminal, with keys like vim's. Its main goal is an easy overview of which
-tasks are busy, done or still have to be done.
+tasks are busy, done or still have to be done, and which are due soon.
 
 You choose the columns and which moves between them are allowed. While the board is open, it also
 serves the same tasks over a small HTTP API, so that a browser version can follow. There is no
@@ -10,11 +10,23 @@ browser version yet.
 It is written in the Blood programming language, to explore what the language can do and how it works.
 
 ```
- Todo (2)                 Doing (1)                Done (1)
- > Fix login              Write docs               Set up repo
-   Add search
-
- API :8080                                                       h/l j/k H/L o e Enter
+ Todo (3)              │ Doing (1)             │ Done (1)
+───────────────────────┼───────────────────────┼───────────────────────
+ ┏━━━━━━━━━━━━━━━━━━━┓ │ ╭───────────────────╮ │ ╭───────────────────╮
+ ┃ Fix login bug     ┃ │ │ Write docs        │ │ │ Set up repo       │
+ ┃ Users get logged  ┃ │ │ Cover the keys    │ │ ╰───────────────────╯
+ ┃ out after an hou… ┃ │ │ and the API       │ │
+ ┃ Due tomorrow      ┃ │ │ Due 15 Jan        │ │
+ ┗━━━━━━━━━━━━━━━━━━━┛ │ ╰───────────────────╯ │
+ ╭───────────────────╮ │                       │
+ │ Add search        │ │                       │
+ │ Find tasks by     │ │                       │
+ │ title and text    │ │                       │
+ ╰───────────────────╯ │                       │
+ ╭───────────────────╮ │                       │
+ │ Dark mode         │ │                       │
+ ╰───────────────────╯ │                       │
+ API :8080                                       h/l j/k H/L o e Enter
 ```
 
 ## Build
@@ -57,6 +69,17 @@ file at once, and each board shows the others' changes within a second or two.
 `tracker` refuses, without changing it, a file that is a database of another program or that was made
 by a newer version of the tracker.
 
+## The board
+
+Each task is a card with its summary, the first two lines of its description and its due date. The
+selected card has a thick outline.
+
+- `↑ 2 more` and `↓ 2 more` count the tasks above and below that don't fit.
+- `←` and `→` beside the column names mean that there are more columns on that side. A terminal of
+  80 characters wide shows four.
+- In a small terminal each task is one line instead, with `>` before the selected one and the due
+  date on the right if there is room.
+
 ## Keys
 
 On the board:
@@ -69,7 +92,7 @@ On the board:
 | `H` `L` | move the task to a column on the left / right; asks which one if several are allowed |
 | `o` | write a new task in your editor |
 | `e` | edit the task in your editor |
-| `Enter` | read the task; `j` `k` scroll, `e` edits, `q` goes back |
+| `Enter` | read the task; `j` `k` scroll, `e` edits, `q` goes back, and the due date keys below work |
 | `dd` | delete the task, after a question |
 | `+` `-` | due one day later / earlier |
 | `D` | remove the due date |
@@ -87,9 +110,12 @@ These commands and the keys above work on the selected task and while reading on
 | `:set due_date +1d` | move it; `-1d`, `+2w` and `+1m` work too |
 | `:remove due_date` | remove it |
 
-A change counts from the due date, or from today if there is none. From three days before the date,
-the outline of the card goes from orange to red. Tasks in the last column count as finished and
-don't warn.
+`+1d` and the like count from the due date, or from today if there is none. Dates have no time of day,
+and today is your computer's date.
+
+Three days before the due date the outline of the card turns orange. It gets redder each day, and is
+red on the date itself and after it. The card also says it in words, such as `Due tomorrow` or
+`2 days late`. Tasks in the last column count as finished and don't warn, unless it is the only column.
 
 ### Writing a task
 
@@ -172,7 +198,7 @@ be reworded; the code stays the same.
 | 409 | `move_refused` | the move isn't allowed |
 | 409 | `conflict` | the version is old |
 | 409 | `column_in_use` | a removed column still has tasks |
-| 422 | `invalid` | the content isn't valid, such as an empty summary |
+| 422 | `invalid` | the content isn't valid, such as an empty summary or a due date that doesn't exist |
 | 503 | `unavailable` | the task file can't be used right now |
 
 Other statuses for a request that can't be handled, such as 400 and 405, also have the code `invalid`;
@@ -181,7 +207,9 @@ those from 500 up have `unavailable`.
 ## Limits
 
 - **Older versions of the tracker can't open the task file** once this version has opened it: due
-  dates changed its tables. Tasks and columns are kept.
+  dates changed its tables. Tasks and columns are kept. Copy the file first if you may want to go back.
+- **Cards read only the first 1000 bytes of a description.** Markdown that ends after that, such as a
+  link defined at the end, shows its symbols on the card. Reading the task shows it properly.
 - **An API crash closes the board too**, because `tracker` runs both in one program. Saved tasks are
   safe. To avoid it, run `tracker board` and `tracker serve` in two terminals.
 - **The API has no login.** It accepts requests from this computer only, but from every user and
@@ -205,10 +233,11 @@ have already built, run `tests/e2e.sh ./task_tracker`.
 | Folder | Contents |
 |---|---|
 | `main.blood`, `args.blood` | the command and its options |
-| `pkg/core` | tasks, columns and the rules for moves |
+| `pkg/core` | tasks, columns, and the rules for moves and due dates |
 | `pkg/store` | the SQLite file |
 | `pkg/api` | the HTTP API |
 | `pkg/board` | the terminal screens |
 
-The design and the reasons behind it are in
-[`docs/superpowers/specs`](docs/superpowers/specs/2026-12-28-task-tracker-design.md).
+The designs and the reasons behind them are in `docs/superpowers/specs`:
+[the tracker](docs/superpowers/specs/2026-12-28-task-tracker-design.md) and
+[due dates](docs/superpowers/specs/2026-12-28-due-dates-design.md).

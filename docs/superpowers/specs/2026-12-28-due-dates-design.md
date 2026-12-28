@@ -39,7 +39,7 @@ They work on the selected card and in the task view.
 ## Looks
 
 - A card has one more line: `Due 15 Jan`, `Due tomorrow`, `Due today` or `2 days late`. The year shows
-  when the date is more than 300 days away.
+  when the date is more than 300 days away. A card too narrow for it leaves out the word `Due`.
 - The outline and that line are normal until 3 days before, then go from orange at 3 days through 2
   and 1 to red on the day itself and after it.
 - In the last column a task is finished: it shows the date without a warning.

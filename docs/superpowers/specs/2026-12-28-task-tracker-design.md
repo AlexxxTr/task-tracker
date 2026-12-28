@@ -74,8 +74,8 @@ from the start, and the board must show it, although the local store rarely caus
 - A column that still has tasks can't be removed.
 - New tasks start in the first column **(call)**.
 - First run creates Todo -> Doing, Doing -> Done or Todo, Done -> Doing **(call)**.
-- A task has a numeric id, summary, description, column, version, and created/updated times. The
-  summary is one non-empty line.
+- A task has a numeric id, summary, description, column, version, created/updated times, and maybe a
+  due date. The summary is one non-empty line.
 - An edit sends the version it started from. If the task changed meanwhile, it is refused
   as a conflict rather than overwriting **(call)**.
 
@@ -116,6 +116,8 @@ from the start, and the board must show it, although the local store rarely caus
 | `o` `e` | create / edit in the editor |
 | `Enter` | task view: rendered summary and description, scrolls with `j` `k` |
 | `dd` | delete, after confirmation |
+| `+` `-` / `D` | move the due date a day / remove it; also in the task view |
+| `:set due_date` / `:remove due_date` | change / remove the due date; also in the task view |
 | `:board` | open board setup |
 | `r` | reload |
 | `q` | go back, or quit from the board |
@@ -169,6 +171,7 @@ JSON on `127.0.0.1` only.
 | `GET /tasks`, `POST /tasks` | list, create |
 | `GET`, `PUT`, `DELETE /tasks/{id}` | read, edit, delete |
 | `POST /tasks/{id}/move` | move to a column |
+| `PUT`, `DELETE /tasks/{id}/due_date` | set, remove the due date |
 | `GET /board`, `PUT /board` | read, replace columns and flow |
 
 `PUT /board` replaces the current `/columns` and `/columns/add` routes. Errors: 404 unknown task,
