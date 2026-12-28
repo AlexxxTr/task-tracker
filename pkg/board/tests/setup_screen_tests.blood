@@ -64,7 +64,7 @@ test "the screen looks like the sketch" {
     assert app.row(20) == " Review: tasks can't enter"
     assert app.row(21) == ""
     assert app.row(22) == " j/k select  Tab switch side  Space toggle  o add  r rename"
-    assert app.row(23) == " J/K reorder  dd remove  s save  q back"
+    assert app.row(23) == " J/K reorder  dd remove  s save  q back  ? help"
 }
 
 test "unsaved shows only while the draft differs" {
@@ -466,13 +466,13 @@ test "a long flow line is shortened and leaves the keys alone" {
     let app = setup_drawn(s, 80, 24)
     assert app.row(19) == " Column 0 → Column 1    Column 1 → Column 2    Column 2 → Column 3    +9 more"
     assert app.row(22).contains("j/k select")
-    assert app.row(23).contains("q back")
+    assert app.row(23).contains("? help")
 }
 
 test "one flow entry wider than the screen is cut" {
     let columns: Vec<core.Column> = [setup_column("a", "A", ["b"]), setup_column("b", "B".repeat(200), ["a"])]
     let app = setup_drawn(SetupScreen.new(core.Board { version: 1, columns }, []), 40, 24)
-    let flow = app.row(18)
+    let flow = app.row(17)
     assert flow.contains("A → BBB")
     assert flow.contains("…")
     assert flow.ends_with("+1 more")
@@ -480,7 +480,7 @@ test "one flow entry wider than the screen is cut" {
 
 test "every key hint shows on a 40 column screen" {
     let app = setup_drawn(setup_screen(), 40, 24)
-    for hint in ["j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back"] {
+    for hint in ["j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back", "? help"] {
         assert app.contains(hint)
     }
 }

@@ -1,5 +1,28 @@
 namespace board
 
+/// The line typed after `:`.
+@derive(std.Default)
+priv struct CommandLine {
+    text: str = "",
+    typed: str = "", // the text without what Tab put there, which decides the suggestions
+}
+
+/// Where a command is typed, and for which task.
+priv struct CommandPlace {
+    on_board: bool,
+    task: Option<core.Task>,
+    today: std.time.Date,
+}
+
+/// A command as the suggestions and the help list it.
+priv struct CommandInfo { text: str, about: str, needs_task: bool }
+
+priv struct Suggestion {
+    line: str, // what Tab puts on the line
+    shown: str,
+    about: str,
+}
+
 /// What a key did to a line being typed.
 @derive(Copy, Eq)
 priv enum CommandKey { Typed, Cancelled, Entered }
@@ -13,20 +36,122 @@ priv enum Command {
     Wrong { reason: str },
 }
 
-priv fn command_key(mut text: str, ev: terminal.Event) -> CommandKey {
+priv const COMMAND_SET_DUE: str = "set due_date "
+
+/// The commands of the board or the task view. One that ends in a space takes a value.
+priv fn command_list(on_board: bool) -> Vec<CommandInfo> {
+    let commands: Vec<CommandInfo> = []
+    if on_board { commands.push(CommandInfo { text: "board", about: "change the columns and their moves", needs_task: false }) }
+    commands.push(CommandInfo { text: COMMAND_SET_DUE, about: "set or move the due date", needs_task: true })
+    commands.push(CommandInfo { text: "remove due_date", about: "remove the due date", needs_task: true })
+    commands.push(CommandInfo { text: "q", about: if on_board { "quit" } else { "go back to the board" }, needs_task: false })
+    commands
+}
+
+/// What may follow the text that was typed, best known first.
+priv fn command_suggestions(line: CommandLine, place: CommandPlace) -> Vec<Suggestion> {
+    let typed = command_one_spaced(line.typed)
+    if typed.starts_with(COMMAND_SET_DUE) {
+        let .Some(task) = place.task else { return [] }
+        return due_suggestions(typed[COMMAND_SET_DUE.len()..typed.len()], task, place.today)
+    }
+    let found: Vec<Suggestion> = []
+    for command in command_list(place.on_board) {
+        if !command.text.starts_with(typed) || (command.needs_task && place.task is .None) { continue }
+        found.push(Suggestion { line: command.text.clone(), shown: ":${command.text.trim()}", about: command.about.clone() })
+    }
+    found
+}
+
+priv fn due_suggestions(typed: str, task: core.Task, today: std.time.Date) -> Vec<Suggestion> {
+    let old = if core.due_on(task) is .Some(date) { "${due_day(date, today)} → " } else { "" }
+    let found: Vec<Suggestion> = []
+    let values: Vec<str> = ["+1d", "+1w", "+1m", std.time.format_date(today)]
+    for i in 0..values.len() {
+        if !values[i].starts_with(typed) { continue }
+        let about = "today"
+        if i < 3 {
+            // A shift past the last year has no result, so it isn't offered.
+            let .Some(date) = due_after_shift(task, values[i], today) else { continue }
+            about = "$old${due_day(date, today)}"
+        }
+        found.push(Suggestion { line: "$COMMAND_SET_DUE${values[i]}", shown: values[i].clone(), about })
+    }
+    found
+}
+
+priv fn due_after_shift(task: core.Task, shift: str, today: std.time.Date) -> Option<std.time.Date> {
+    let after = try { core.changed_due(task.due_date, core.parse_due_change(shift)?, today)? } catch { core.Invalid { .. } => return .None }
+    core.due_on(core.Task { due_date: after, ..task.clone() })
+}
+
+/// `text` without spaces before it, and with one where there are more.
+priv fn command_one_spaced(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        if c != ' ' || (!out.is_empty() && !out.ends_with(" ")) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Puts the suggestion after or before the one on the line there, going round.
+priv fn command_complete(mut line: CommandLine, back: bool, place: CommandPlace) {
+    let found = command_suggestions(line, place)
+    let count = found.len()
+    if count == 0 { return }
+    let current = found.find_index { one => one.line == line.text }
+    let next = match current {
+        .Some(at) => if back { (at + count - 1) % count } else { (at + 1) % count },
+        .None => if back { count - 1 } else { 0 },
+    }
+    line.text = found[next].line.clone()
+    // The only one left is as good as typed, so its values come next.
+    if count == 1 { line.typed = line.text.clone() }
+}
+
+priv fn command_key(mut line: CommandLine, ev: terminal.Event, place: CommandPlace) -> CommandKey {
     if board_key_is(ev, terminal.KEY_ESCAPE) { return .Cancelled }
     if board_key_is(ev, terminal.KEY_ENTER) { return .Entered }
+    let is_back_tab = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+    if is_back_tab || board_key_is(ev, terminal.KEY_TAB) {
+        command_complete(mut line, is_back_tab, place)
+        return .Typed
+    }
     if board_key_is(ev, terminal.KEY_BACKSPACE) {
-        if text.is_empty() { return .Cancelled }
-        text = text[0..text.len() - 1].clone()
+        if line.text.is_empty() { return .Cancelled }
+        line.text = line.text[0..line.text.len() - 1].clone()
+        line.typed = line.text.clone()
         return .Typed
     }
     // Only printable ASCII: every command is ASCII, and Backspace may then drop one byte.
     if ev is .Key { code, mods, .. } {
         let other_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)
-        if other_mods == 0 && code >= ' ' && code <= '~' { text.push(std.text.from_scalar(code)) }
+        if other_mods == 0 && code >= ' ' && code <= '~' {
+            line.text.push(std.text.from_scalar(code))
+            line.typed = line.text.clone()
+        }
     }
     .Typed
+}
+
+/// The first `height` suggestions, or those around the one on the line.
+priv fn command_draw_suggestions<Msg>(found: Vec<Suggestion>, line: str, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let at = found.find_index { one => one.line == line }
+    let first = board_window_start(at ?? 0, height.to_u64(), found.len())
+    let longest = 0u64
+    for one in found { longest = std.num.max(longest, one.shown.len()) }
+    let indent = board_indent(width)
+    let room = width - indent
+    let shown_width = std.num.min(longest + 5, room.to_u64()).to_u16() // with the marker and a gap
+    let ink = v.theme().quiet.foreground
+    v.col(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
+        for i in first..std.num.min(first + height.to_u64(), found.len()) {
+            v.row(width: .Fixed(room), height: .Fixed(1)) { mut v =>
+                board_draw_choice(found[i].shown, at == .Some(i), shown_width, mut v)
+                board_draw_text(found[i].about, room - shown_width, .{ foreground: ink }, mut v)
+            }
+        }
+    }
 }
 
 priv fn parse_command(text: str) -> Command {

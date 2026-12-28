@@ -111,7 +111,7 @@ test "tasks are cards, with a thick outline around the selected one" {
         " ↓ 1 more              │                       │",
     ]
     for i in 0u64..13 { assert app.row(i) == expected[i] }
-    assert app.row(13) == " API :8080                                       h/l j/k H/L o e Enter"
+    assert app.row(13) == " API :8080                               h/l j/k H/L o e Enter  ? help"
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
@@ -887,7 +887,7 @@ test "the selection stays visible on a small screen" {
         let app = board_test_app(s, 20, 6)
         assert app.contains(shown)
         assert app.row(0) == "← Column 7 (200)   →"
-        assert app.row(5) == " API :8080"
+        assert app.row(5) == " API :8080   ? help"
         assert board_test_app(s, 1, 1).text() == ">"
     }
 }
@@ -977,4 +977,119 @@ test "a long column name keeps its count" {
     let header = board_test_app(s, 40, 6).row(0)
     assert header.contains("… (0)")
     assert header.ends_with(" Next (0)")
+}
+
+priv fn board_test_tab(mut s: BoardScreen, mods: u8 = 0) -> BoardAction {
+    board_test_key(mut s, terminal.KEY_TAB, mods, terminal.KEY_PRESS)
+}
+
+/// The rows of an 80 by 24 board from `first` to the last.
+priv fn board_test_rows(s: BoardScreen, first: u64) -> str {
+    let app = board_test_app(s, 80, 24)
+    let rows: Vec<str> = []
+    for i in first..24 { rows.push(app.row(i)) }
+    std.text.join(rows, "\n")
+}
+
+test "a colon lists the commands, and typing narrows the list" {
+    let s = board_test_due("todo", "2027-01-15")
+    board_test_type(mut s, ":")
+    assert board_test_rows(s, 19) == "   :board             change the columns and their moves\n   :set due_date      set or move the due date\n   :remove due_date   remove the due date\n   :q                 quit\n :█"
+    assert board_test_app(s, 80, 24).contains("┃ Task 1")
+    board_test_type(mut s, "s")
+    assert board_test_rows(s, 22) == "   :set due_date   set or move the due date\n :s█"
+    board_test_type(mut s, "x")
+    assert !board_test_rows(s, 20).contains("set or move")
+    board_test_escape(mut s)
+    assert !board_test_text(s).contains(":q")
+}
+
+test "Tab and Shift+Tab put a suggestion on the line and go round" {
+    let s = board_test_due("todo", "2027-01-15")
+    board_test_type(mut s, ":")
+    for line in ["board", "set due_date ", "remove due_date", "q", "board"] {
+        assert board_test_tab(mut s) == .Redraw
+        assert board_test_footer(s) == " :$line█"
+        assert board_test_app(s, 80, 24).contains("> :${line.trim()}")
+    }
+    for line in ["q", "remove due_date"] {
+        board_test_tab(mut s, terminal.MOD_SHIFT)
+        assert board_test_footer(s) == " :$line█"
+    }
+    assert board_test_enter(mut s) == .ChangeDue { id: 1, change: .Remove }
+    board_test_type(mut s, ":")
+    board_test_tab(mut s, terminal.MOD_SHIFT)
+    assert board_test_enter(mut s) == .Quit
+}
+
+test "Enter never runs a suggestion that isn't on the line" {
+    let s = board_test_due("todo", "2027-01-15")
+    board_test_type(mut s, ":remo")
+    assert board_test_enter(mut s) == .Redraw
+    assert board_test_footer(s) == " Unknown command: remo"
+}
+
+test "a due date command offers values with the date they give" {
+    let s = board_test_due("todo", "2027-01-15")
+    board_test_type(mut s, ":s")
+    board_test_tab(mut s)
+    assert board_test_rows(s, 19) == "   +1d          15 Jan → 16 Jan\n   +1w          15 Jan → 22 Jan\n   +1m          15 Jan → 15 Feb\n   2026-12-28   today\n :set due_date █"
+    board_test_tab(mut s)
+    board_test_tab(mut s)
+    assert board_test_footer(s) == " :set due_date +1w█"
+    assert board_test_app(s, 80, 24).contains("> +1w")
+    assert board_test_enter(mut s) == .ChangeDue { id: 1, change: .Days(7) }
+    // Typing goes on from a suggestion, and spaces don't matter.
+    board_test_type(mut s, ":")
+    board_test_tab(mut s)
+    board_test_tab(mut s)
+    board_test_type(mut s, " 2")
+    assert board_test_rows(s, 22) == "   2026-12-28   today\n :set due_date  2█"
+    board_test_tab(mut s)
+    assert board_test_enter(mut s) == .ChangeDue { id: 1, change: .On(std.time.Date { year: 2026, month: 12, day: 28 }) }
+    // Without a due date, a shift counts from today.
+    s = BoardScreen.new(core.default_board(), board_test_tasks())
+    s.today = std.time.Date { year: 2026, month: 12, day: 28 }
+    board_test_type(mut s, ":set due_date +1m")
+    assert board_test_rows(s, 22) == " > +1m   28 Jan\n :set due_date +1m█"
+    // A year is named when it says something, and a date that can't be is left out.
+    s = board_test_due("todo", "9999-12-31")
+    board_test_type(mut s, ":set due_date ")
+    assert board_test_rows(s, 22) == "   2026-12-28   today\n :set due_date █"
+    s = board_test_due("todo", "2028-01-15")
+    board_test_type(mut s, ":set due_date +1d")
+    assert board_test_app(s, 80, 24).contains("+1d   15 Jan 2028 → 16 Jan 2028")
+}
+
+test "due date commands are only suggested for a selected task" {
+    let s = BoardScreen.new(core.default_board(), [])
+    board_test_type(mut s, ":")
+    assert board_test_rows(s, 21) == "   :board   change the columns and their moves\n   :q       quit\n :█"
+    board_test_type(mut s, "set due_date ")
+    assert !board_test_text(s).contains("+1d")
+    assert board_test_tab(mut s) == .Redraw
+    assert board_test_footer(s) == " :set due_date █"
+}
+
+test "suggestions shrink before the selected task goes, at every size" {
+    let app = tui.TestApp.new<BoardTestMsg>(1, 1)
+    for keys in [":", ":set due_date "] {
+        let s = board_test_crowded()
+        s.select_task(150)
+        board_test_type(mut s, keys)
+        for width in 1u16..=45 {
+            for height in 1u16..=20 {
+                app.resize(width, height)
+                app.draw { mut v => draw_board(s, "API :8080", width, height, mut v) }
+                if width >= 12 && height >= 3 { assert app.contains("> T") || app.contains("┃ T") }
+                assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            }
+        }
+    }
+}
+
+test "a narrow last line keeps the hint for help the longest" {
+    let s = board_test_screen()
+    assert board_test_app(s, 40, 12).row(11) == " API :8080                       ? help"
+    assert board_test_app(s, 15, 12).row(11) == " API :8080"
 }

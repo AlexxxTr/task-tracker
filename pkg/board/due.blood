@@ -28,8 +28,7 @@ priv fn due_color(days: i64) -> Option<tui.Color> {
 /// only its date.
 priv fn due_card_note(task: core.Task, today: std.time.Date, is_finished: bool, width: u64) -> DueNote {
     let (.Some(date), .Some(days)) = (core.due_on(task), due_days(task, today)) else { return DueNote {} }
-    let is_near = days <= DUE_NEAR_DAYS && days >= -DUE_NEAR_DAYS
-    let short = if is_near { due_short(date) } else { "${due_short(date)} ${date.year}" }
+    let short = due_day(date, today)
     let due = if short.len() + 4 <= width { "Due " } else { "" }
     let plain = "$due$short"
     if is_finished { return DueNote { text: plain } }
@@ -55,6 +54,12 @@ priv fn due_note(task: core.Task, today: std.time.Date, is_finished: bool) -> Du
 }
 
 priv fn due_late(days: i64) -> str { if days == -1 { "1 day late" } else { "${-days} days late" } }
+
+/// Like `15 Jan`, or `15 Jan 2028` when it is far from `today`.
+priv fn due_day(date: std.time.Date, today: std.time.Date) -> str {
+    let days = std.time.days_from_civil(date) - std.time.days_from_civil(today)
+    if days <= DUE_NEAR_DAYS && days >= -DUE_NEAR_DAYS { due_short(date) } else { "${due_short(date)} ${date.year}" }
+}
 
 /// Like `15 Jan`.
 priv fn due_short(date: std.time.Date) -> str { "${date.day.to_u64()} ${std.time.month_short(date.month)}" }

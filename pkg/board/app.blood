@@ -22,22 +22,48 @@ struct App {
     priv status: str,
     priv board: BoardScreen,
     priv screen: AppScreen, // drawn over the board
+    priv help: Option<HelpScreen>, // drawn over the screen
     priv edit: Option<AppEdit>, // waits for the terminal loop to stop
     priv kept: Vec<str>, // files with text that was never saved, oldest first
 }
 
 fn App.open(status: str) -> App needs { api.TrackerApi } {
     let nothing = core.Board { version: 0, columns: [] }
-    let a = App { status: status.clone(), board: BoardScreen.new(nothing, []), screen: .Board, edit: .None, kept: [] }
+    let a = App { status: status.clone(), board: BoardScreen.new(nothing, []), screen: .Board, help: .None, edit: .None, kept: [] }
     a.reload()
     a
 }
 
 /// `.Quit` ends the terminal loop: for good, or for the editor when `take_edit` gives something.
 fn App.on_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerApi } {
+    if std.mem.replace(mut a.help, .None) is .Some(help) && !board_is_ctrl_c(ev) {
+        let screen = help
+        let action = screen.on_key(ev)
+        if action != .Close { a.help = .Some(screen) }
+        return if action == .None { .None } else { .Redraw }
+    }
+    let opens_help = board_is_press(ev) && !board_is_repeat(ev) && board_key_is(ev, '?') && app_takes_keys(a)
+    // The screen gets the key too, so that it forgets a first `d` or `g` and an old message.
+    let action = app_on_screen_key(mut a, ev)
+    if !opens_help { return action }
+    a.help = .Some(HelpScreen.new())
+    .Redraw
+}
+
+/// Whether the open screen takes keys as its commands, not as text or as the answer to a question.
+priv fn app_takes_keys(a: App) -> bool {
+    match a.screen {
+        .Board => a.board.takes_keys(),
+        .Task(view) => view.takes_keys(),
+        .Setup(view) => view.takes_keys(),
+    }
+}
+
+priv fn app_on_screen_key(mut a: App, ev: terminal.Event) -> tui.Action needs { api.TrackerApi } {
     match move std.mem.replace(mut a.screen, AppScreen.Board) {
         .Board => app_on_board_key(mut a, ev),
         .Task(view) => {
+            view.today = a.board.today
             let action = view.on_key(ev)
             if action == .Back { return .Redraw }
             a.screen = .Task(view)
@@ -97,12 +123,20 @@ fn App.draw(mut a: App, mut v: tui.View<AppMsg>) needs { std.sys.Fs } {
     app_drop_missing(mut a)
     let width = v.cols
     let height = v.rows
+    if a.help is .Some(help) {
+        let topic: HelpTopic = match a.screen { .Board => .Board, .Task(_) => .Task, .Setup(_) => .Setup }
+        let screen = help
+        draw_help(mut screen, topic, width, height, mut v)
+        a.help = .Some(screen)
+        return
+    }
     match move std.mem.replace(mut a.screen, AppScreen.Board) {
         .Board => draw_board(a.board, app_status_line(a), width, height, mut v),
         .Task(view) => {
             // One cell of indent, and one for the scrollbar.
             let text_width = width - std.num.min(width, 2)
             let source = view.task.description.clone()
+            view.today = a.board.today
             view.due = due_note(view.task, a.board.today, board_is_finished(a.board, view.task.column))
             draw_task(mut view, width, height, mut v) { mut v => draw_markdown(source, text_width, mut v) }
             a.screen = .Task(view)
@@ -180,7 +214,7 @@ priv fn App.reload(mut a: App) -> bool needs { api.TrackerApi } {
     }
     a.screen = .Board
     // The next keys belong to that line; as keys of the board they would change another task.
-    if typed is .Some(text) { a.board.resume_command(text, old.id) }
+    if typed is .Some(line) { a.board.resume_command(line, old.id) }
     // The view's message may say why a text wasn't saved, and end in its path.
     let rest = if unread.is_empty() { "" } else { ". $unread" }
     app_tell(mut a, "\"${old.summary}\" was deleted$rest")

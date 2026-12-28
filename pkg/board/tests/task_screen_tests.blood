@@ -44,7 +44,7 @@ test "the task view shows the summary, the body and key hints" {
     assert app.row(1) == ""
     assert app.row(2) == " line 0"
     assert app.row(3) == " line 1"
-    assert app.row(9) == " j/k scroll  e edit  +/- D due  q back"
+    assert app.row(9) == " j/k scroll  e edit  q back  ? help"
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
@@ -190,7 +190,7 @@ test "a message replaces the key hints until the next key" {
         assert task_test_key(mut s, 'e', 0, terminal.KEY_RELEASE) == .None
         assert task_test_draw(mut s, 40, 10, 2).contains("Not saved")
         assert task_test_type(mut s, keys) == .Redraw
-        assert task_test_draw(mut s, 40, 10, 2).row(9) == " j/k scroll  e edit  +/- D due  q back"
+        assert task_test_draw(mut s, 40, 10, 2).row(9) == " j/k scroll  e edit  q back  ? help"
     }
 }
 
@@ -286,5 +286,34 @@ test "the task view shows the due date under the summary" {
         let app = task_test_draw(mut s, 40, 10, 2)
         assert app.row(1) == shown
         assert app.row(3) == " line 0"
+    }
+}
+
+test "the task view suggests its own commands" {
+    let s = task_test_screen("Fix login")
+    s.today = std.time.Date { year: 2026, month: 12, day: 28 }
+    task_test_type(mut s, ":")
+    let app = task_test_draw(mut s, 60, 10, 30)
+    assert app.row(6) == "   :set due_date      set or move the due date"
+    assert app.row(7) == "   :remove due_date   remove the due date"
+    assert app.row(8) == "   :q                 go back to the board"
+    assert app.row(9) == " :█"
+    assert app.row(0).starts_with(" Fix login")
+    assert !app.contains(":board")
+    task_test_key(mut s, terminal.KEY_TAB, 0, terminal.KEY_PRESS)
+    task_test_type(mut s, "+1w")
+    assert task_test_draw(mut s, 60, 10, 30).row(8) == " > +1w   4 Jan"
+    assert task_test_key(mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .ChangeDue { id: 7, change: .Days(7) }
+    assert task_test_draw(mut s, 60, 10, 2).row(9) == " j/k scroll  e edit  +/- D due  q back  ? help"
+}
+
+test "the task view draws its suggestions at every small size" {
+    let s = task_test_screen("Fix login")
+    task_test_type(mut s, ":")
+    for width in 1u16..=30 {
+        for height in 1u16..=8 {
+            let app = task_test_draw(mut s, width, height, 30)
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        }
     }
 }

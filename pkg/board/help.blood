@@ -1,0 +1,150 @@
+namespace board
+
+@derive(Copy, Eq)
+priv enum HelpTopic { Board, Task, Setup }
+
+/// The keys of the screen it covers.
+@derive(Copy)
+struct HelpScreen {
+    offset: u64, // rows scrolled off the top
+    max_offset: u64, // as of the last draw, which knows the height
+}
+
+fn HelpScreen.new() -> HelpScreen { HelpScreen { offset: 0, max_offset: 0 } }
+
+@derive(Copy, Eq)
+enum HelpAction { None, Redraw, Close }
+
+fn HelpScreen.on_key(mut s: HelpScreen, ev: terminal.Event) -> HelpAction {
+    if !board_is_press(ev) { return .None }
+    let old = s.offset
+    if board_key_is(ev, 'j') { s.offset = std.num.min(old + 1, s.max_offset) }
+    if board_key_is(ev, 'k') { s.offset = old.saturating_sub(1) }
+    if s.offset != old { return .Redraw }
+    let closes = board_is_any_key(ev, "?q") || board_key_is(ev, terminal.KEY_ESCAPE)
+    if closes && !board_is_repeat(ev) { .Close } else { .None }
+}
+
+/// A key with what it does, a heading without a key, or an empty line.
+@derive(std.Default)
+priv struct HelpLine { keys: str = "", about: str = "" }
+
+priv const HELP_KEYS_WIDTH: u16 = 9
+/// The narrowest screen that shows two lists side by side.
+priv const HELP_WIDE: u16 = 76
+
+priv fn help_title(topic: HelpTopic) -> str {
+    match topic {
+        .Board => "Keys on the board",
+        .Task => "Keys while reading a task",
+        .Setup => "Keys in the board setup",
+    }
+}
+
+priv fn help_lines(heading: str, keys: Vec<(str, str)>) -> Vec<HelpLine> {
+    let lines: Vec<HelpLine> = [HelpLine { about: heading.clone() }]
+    for (key, about) in keys { lines.push(HelpLine { keys: key.clone(), about: about.clone() }) }
+    lines
+}
+
+/// Moving around and the other keys.
+priv fn help_left(topic: HelpTopic) -> Vec<HelpLine> {
+    let (moves, others): (Vec<(str, str)>, Vec<(str, str)>) = match topic {
+        .Board => (
+            [("h l", "previous / next column"), ("j k", "next / previous task"), ("gg G", "first / last task"), ("Enter", "read the task")],
+            [(":", "type a command; Tab completes it"), ("r", "reload"), ("q Ctrl-C", "quit")],
+        ),
+        .Task => (
+            [("j k", "scroll down / up"), ("gg G", "top / bottom"), ("q Esc", "go back to the board")],
+            [(":", "type a command; Tab completes it"), ("Ctrl-C", "quit")],
+        ),
+        .Setup => (
+            [("j k", "next / previous"), ("Tab", "switch between columns and moves")],
+            [("s", "save"), ("q", "go back; asks if something isn't saved"), ("Ctrl-C", "quit; asks if something isn't saved")],
+        ),
+    }
+    let lines = help_lines("Move around", moves)
+    lines.push(HelpLine {})
+    for line in help_lines("Other", others) { lines.push(line.clone()) }
+    lines
+}
+
+/// Changing what is selected.
+priv fn help_right(topic: HelpTopic) -> Vec<HelpLine> {
+    match topic {
+        .Board => help_lines("Change tasks", [
+            ("o", "write a new task"), ("e", "edit"), ("H L", "move to a column on the left / right"),
+            ("+ -", "due a day later / earlier"), ("D", "remove the due date"), ("dd", "delete, after a question"),
+        ]),
+        .Task => help_lines("Change the task", [("e", "edit"), ("+ -", "due a day later / earlier"), ("D", "remove the due date")]),
+        .Setup => help_lines("Change the board", [
+            ("Space", "allow or forbid the selected move"), ("o r", "add / rename a column"),
+            ("J K", "move the column down / up"), ("dd", "remove the column"),
+        ]),
+    }
+}
+
+/// The commands, with their longest name deciding how wide the first part is.
+priv fn help_commands(topic: HelpTopic) -> Vec<HelpLine> {
+    if topic == .Setup { return [] }
+    let lines = help_lines("Commands", [])
+    for command in command_list(topic == .Board) { lines.push(HelpLine { keys: ":${command.text.trim()}", about: command.about.clone() }) }
+    lines
+}
+
+priv fn draw_help<Msg>(mut s: HelpScreen, topic: HelpTopic, width: u16, height: u16, mut v: tui.View<Msg>) {
+    if width == 0 || height == 0 { return }
+    let left = help_left(topic)
+    let right = help_right(topic)
+    let commands = help_commands(topic)
+    let is_wide = width >= HELP_WIDE
+    if !is_wide {
+        left.push(HelpLine {})
+        for line in right { left.push(line.clone()) }
+        right = []
+    }
+    let lists = std.num.max(left.len(), right.len())
+    // The title and an empty row, the lists, an empty row and the commands.
+    let total = 2 + lists + (if commands.is_empty() { 0u64 } else { 1 + commands.len() })
+    let footer: u16 = if height > 1 { 1 } else { 0 }
+    let rows = (height - footer).to_u64()
+    s.max_offset = total.saturating_sub(rows)
+    s.offset = std.num.min(s.offset, s.max_offset)
+
+    let theme = v.theme()
+    let indent = board_indent(width)
+    let inner = width - indent
+    let left_width = if is_wide { inner / 2 } else { inner }
+    v.col(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
+        v.col(width: .Fixed(inner), height: .Fixed(height - footer)) { mut v =>
+            for i in s.offset..std.num.min(s.offset + rows, total) {
+                if i == 0 {
+                    board_draw_text(help_title(topic), inner, .{ foreground: theme.title.foreground, bold: true }, mut v)
+                } else if i >= 2 && i < 2 + lists {
+                    v.row(width: .Fixed(inner), height: .Fixed(1)) { mut v =>
+                        help_draw_line(left.get_cloned(i - 2) ?? HelpLine {}, HELP_KEYS_WIDTH, left_width, mut v)
+                        help_draw_line(right.get_cloned(i - 2) ?? HelpLine {}, HELP_KEYS_WIDTH, inner - left_width, mut v)
+                    }
+                } else if i > 2 + lists {
+                    help_draw_line(commands[i - 3 - lists], 19, inner, mut v)
+                } else {
+                    board_draw_text("", inner, .{}, mut v)
+                }
+            }
+        }
+        if footer > 0 {
+            let hint = if s.max_offset > 0 { "j/k scroll  ? or Esc closes" } else { "? or Esc closes" }
+            board_draw_text(hint, inner, .{ foreground: theme.faint.foreground }, mut v)
+        }
+    }
+}
+
+priv fn help_draw_line<Msg>(line: HelpLine, keys_width: u16, width: u16, mut v: tui.View<Msg>) {
+    if width == 0 { return }
+    if line.keys.is_empty() { return board_draw_text(line.about, width, .{ bold: true }, mut v) }
+    let first = std.num.min(keys_width, width)
+    v.row(width: .Fixed(width), height: .Fixed(1)) { mut v =>
+        board_draw_text(line.keys, first, .{ foreground: v.theme().accent.foreground }, mut v)
+        board_draw_text(line.about, width - first, .{}, mut v)
+    }
+}

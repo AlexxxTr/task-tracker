@@ -6,7 +6,8 @@ pub enum TaskAction { None, Redraw, Back, Edit { id: u64 }, ChangeDue { id: u64,
 pub struct TaskScreen {
     task: core.Task,
     due: DueNote, // shown under the summary
-    priv command: Option<str>, // the line being typed after `:`
+    today: std.time.Date, // for the dates that commands would give
+    priv command: Option<CommandLine>, // the line being typed after `:`
     priv opened_by: u32, // the key that opened that line, until the next press
     priv offset: u32, // lines scrolled off the top
     priv max_offset: u32, // as of the last draw, which knows the wrapped height
@@ -15,11 +16,14 @@ pub struct TaskScreen {
 }
 
 pub fn TaskScreen.new(task: core.Task) -> TaskScreen {
-    TaskScreen { task: task.clone(), due: DueNote {}, command: .None, opened_by: 0, offset: 0, max_offset: 0, pending_g: false, message: "" }
+    TaskScreen { task: task.clone(), due: DueNote {}, today: std.time.Date { year: 1970, month: 1, day: 1 }, command: .None, opened_by: 0, offset: 0, max_offset: 0, pending_g: false, message: "" }
 }
 
 /// Shows `text` instead of the key hints until the next key; a line being typed goes first.
 pub fn TaskScreen.set_message(mut s: TaskScreen, text: str) { s.message = text.clone() }
+
+/// Whether keys are commands of the task view, not text.
+fn TaskScreen.takes_keys(s: TaskScreen) -> bool { s.command is .None }
 
 pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     let .Key { code, .. } = ev else { return .None }
@@ -30,18 +34,18 @@ pub fn TaskScreen.on_key(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     } else {
         s.opened_by = 0
     }
-    if std.mem.replace(mut s.command, .None) is .Some(text) { return task_on_command_key(mut s, text.clone(), ev) }
+    if std.mem.replace(mut s.command, .None) is .Some(line) { return task_on_command_key(mut s, line.clone(), ev) }
     let had_message = !s.message.is_empty()
     s.message = ""
     let action = task_on_press(mut s, ev)
     if had_message && action == .None { .Redraw } else { action }
 }
 
-priv fn task_on_command_key(mut s: TaskScreen, move text: str, ev: terminal.Event) -> TaskAction {
-    match command_key(mut text, ev) {
-        .Typed => { s.command = .Some(text) },
+priv fn task_on_command_key(mut s: TaskScreen, move line: CommandLine, ev: terminal.Event) -> TaskAction {
+    match command_key(mut line, ev, task_command_place(s)) {
+        .Typed => { s.command = .Some(line) },
         .Cancelled => {},
-        .Entered => match parse_command(text) {
+        .Entered => match parse_command(line.text) {
             .Nothing => {},
             .Setup => { s.message = ":board works on the board; press q first" },
             .Quit => return .Back,
@@ -50,6 +54,10 @@ priv fn task_on_command_key(mut s: TaskScreen, move text: str, ev: terminal.Even
         },
     }
     .Redraw
+}
+
+priv fn task_command_place(s: TaskScreen) -> CommandPlace {
+    CommandPlace { on_board: false, task: .Some(s.task.clone()), today: s.today }
 }
 
 priv fn task_on_press(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
@@ -64,7 +72,7 @@ priv fn task_on_press(mut s: TaskScreen, ev: terminal.Event) -> TaskAction {
     if board_key_is(ev, 'k') { s.offset = s.offset.saturating_sub(1); return .Redraw }
     if board_key_is(ev, 'G') { s.offset = s.max_offset; return .Redraw }
     if board_key_is(ev, 'e') { return .Edit(s.task.id) }
-    if board_key_is(ev, ':') { s.command = .Some(""); s.opened_by = ':'; return .Redraw }
+    if board_key_is(ev, ':') { s.command = .Some(CommandLine {}); s.opened_by = ':'; return .Redraw }
     if due_key_change(ev) is .Some(change) { return .ChangeDue { id: s.task.id, change } }
     if board_key_is(ev, 'q') || board_key_is(ev, terminal.KEY_ESCAPE) { return .Back }
     .None
@@ -81,14 +89,23 @@ pub fn draw_task<Msg>(mut s: TaskScreen, width: u16, height: u16, mut v: tui.Vie
     let screen = v.open_col(width: .Fixed(width), height: .Fixed(height))
     defer v.end(move screen)
 
-    if height > footer_height { task_draw_text(mut s, width, height - footer_height, mut v, body) }
+    let suggestions: Vec<Suggestion> = if s.command is .Some(line) { command_suggestions(line, task_command_place(s)) } else { [] }
+    let above_footer = height - footer_height
+    // A row of text always stays.
+    let list_height = std.num.min(suggestions.len(), above_footer.to_u64().saturating_sub(1)).to_u16()
+    if above_footer > 0 { task_draw_text(mut s, width, above_footer - list_height, mut v, body) }
+    if list_height > 0 && s.command is .Some(line) { command_draw_suggestions(suggestions, line.text, width, list_height, mut v) }
     if footer_height == 0 { return }
     let footer_width = width - indent
     v.row(width: .Fixed(width), height: .Fixed(footer_height), padding: .{ left: indent.to_u8() }) { mut v =>
-        if s.command is .Some(text) {
-            board_draw_text(":$text█", footer_width, .{ cut: .Left }, mut v)
+        if s.command is .Some(line) {
+            board_draw_text(":${line.text}█", footer_width, .{ cut: .Left }, mut v)
         } else if notice.is_empty() {
-            board_draw_text("j/k scroll  e edit  +/- D due  q back", footer_width, .{ foreground: theme.faint.foreground }, mut v)
+            let all = "j/k scroll  e edit  +/- D due  q back  ? help"
+            let fewer = "j/k scroll  e edit  q back  ? help"
+            let room = footer_width.to_u64()
+            let hints = if all.len() <= room { all } else if fewer.len() <= room { fewer } else { BOARD_SHORT_HINTS }
+            board_draw_text(hints, footer_width, .{ foreground: theme.faint.foreground }, mut v)
         } else {
             board_draw_notice(notice, footer_width, footer_height, mut v)
         }

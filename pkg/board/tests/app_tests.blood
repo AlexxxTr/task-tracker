@@ -147,6 +147,142 @@ test "a command typed while its task is deleted reaches no other task" {
     }
 }
 
+/// Opens the tracker with the tasks One and Two.
+priv fn app_help_test_open() -> App needs { api.TrackerApi } fails { api.Error } {
+    let _ = api.TrackerApi.create_task(app_test_draft("One", "Text"))?
+    let _ = api.TrackerApi.create_task(app_test_draft("Two"))?
+    App.open("API :8080")
+}
+
+test "? shows the keys and commands of the open screen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            assert app_type(mut a, "?") == .Redraw
+            for text in ["Keys on the board", "gg G", "H L", "dd", "+ -", ":board", ":set due_date", ":q", "quit", "? or Esc closes"] {
+                std.test.assert_eq(text, app_shows(mut a, text), true)
+            }
+            assert !app_shows(mut a, "Todo (2)")
+            app_type(mut a, "?")
+            assert app_shows(mut a, "Todo (2)")
+
+            app_type(mut a, "\n?")
+            assert app_shows(mut a, "Keys while reading a task") && app_shows(mut a, "go back to the board")
+            assert !app_shows(mut a, ":board") && !app_shows(mut a, "new task")
+            app_type(mut a, "q")
+            assert app_drawn(mut a).row(0) == " One"
+
+            app_type(mut a, "q:board\n?")
+            assert app_shows(mut a, "Keys in the board setup") && app_shows(mut a, "Space") && !app_shows(mut a, ":q")
+            let _ = a.on_key(terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
+            assert app_shows(mut a, "Board setup")
+        }
+    }
+}
+
+test "keys do nothing below the help, and a half-typed dd is forgotten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            let before = api.TrackerApi.list_tasks()?
+            app_type(mut a, "?")
+            assert app_type(mut a, "+DLoe\n:") == .None
+            assert app_shows(mut a, "Keys on the board")
+            assert app_type(mut a, "q") == .Redraw
+            assert api.TrackerApi.list_tasks()? == before
+            app_type(mut a, "d??d")
+            assert app_shows(mut a, "Press d again to delete")
+            // Holding ? opens the help once.
+            app_type(mut a, "?")
+            assert a.on_key(terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_REPEAT }) == .None
+            assert app_shows(mut a, "Keys on the board")
+        }
+    }
+}
+
+test "? is text while typing and doesn't answer a question" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            app_type(mut a, ":a?")
+            assert app_shows(mut a, ":a?█")
+            app_type(mut a, "\ndd?")
+            assert app_shows(mut a, "Delete \"One\"? y/n")
+            app_type(mut a, "n\n:a?")
+            assert app_shows(mut a, ":a?█")
+            app_type(mut a, "\nq:board\no?")
+            assert app_shows(mut a, "New column: ?")
+        }
+    }
+}
+
+test "what happens during the help shows when it closes, and Ctrl-C still asks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            app_type(mut a, "\n?")
+            api.TrackerApi.delete_task(1)?
+            a.on_message(.Changed)
+            assert app_shows(mut a, "Keys on the board")
+            app_type(mut a, "?")
+            assert app_shows(mut a, "\"One\" was deleted") && app_shows(mut a, "Todo (1)")
+
+            app_type(mut a, ":board\noNew\n?")
+            assert a.on_key(terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) == .Redraw
+            assert app_shows(mut a, "Discard changes?")
+        }
+    }
+}
+
+test "the help scrolls in a small terminal and draws at every size" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-app")?
+        defer dir.close() ?? ()
+        let path = dir.join("tracker.db")?
+        store.prepare(path)?
+        provide { store.Sqlite(path) } {
+            let a = app_help_test_open()?
+            app_type(mut a, "?")
+            let screen = tui.TestApp.new<AppMsg>(44, 8)
+            let _ = screen.draw { mut v => a.draw(mut v) }
+            assert screen.row(0) == " Keys on the board"
+            assert screen.row(7) == " j/k scroll  ? or Esc closes"
+            assert !screen.contains(":q")
+            for _ in 0..60 {
+                app_type(mut a, "j")
+                let _ = screen.draw { mut v => a.draw(mut v) }
+            }
+            assert screen.row(6).starts_with(" :q ")
+            app_type(mut a, "k")
+            let _ = screen.draw { mut v => a.draw(mut v) }
+            assert screen.row(6).starts_with(" :remove due_date")
+            for width in 1u16..=90 {
+                for height in 1u16..=12 {
+                    screen.resize(width, height)
+                    let _ = screen.draw { mut v => a.draw(mut v) }
+                    assert tui.lint_layout(screen.rt.view.decl, screen.rt.laid).is_empty()
+                }
+            }
+        }
+    }
+}
+
 test "an edit starts from the newest text and is stored" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tracker-app")?

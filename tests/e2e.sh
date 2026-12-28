@@ -301,6 +301,26 @@ sees "Removed the due date"
 api GET "/tasks/$task"
 contains '"due_date":null'
 
+step "Tab completes a command and ? shows the keys"
+types ":s"
+sees ":set due_date   set or move the due date"
+presses Tab
+sees "+1w"
+presses Tab
+presses Tab
+presses BTab
+sees "> +1d"
+presses Enter
+sees "Due tomorrow"
+types ":r"
+presses Tab
+presses Enter
+sees "Removed the due date"
+types "?"
+sees "Keys on the board"
+types "?"
+sees_no_more "Keys on the board"
+
 step "setup adds a column with a pasted name"
 types ":board"
 presses Enter

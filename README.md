@@ -26,7 +26,7 @@ It is written in the Blood programming language, to explore what the language ca
  ╭───────────────────╮ │                       │
  │ Dark mode         │ │                       │
  ╰───────────────────╯ │                       │
- API :8080                                       h/l j/k H/L o e Enter
+ API :8080                               h/l j/k H/L o e Enter  ? help
 ```
 
 ## Build
@@ -82,6 +82,8 @@ selected card has a thick outline.
 
 ## Keys
 
+Press `?` on any screen to see its keys and commands; `?` or `Esc` closes that list again.
+
 On the board:
 
 | Key | Action |
@@ -96,20 +98,36 @@ On the board:
 | `dd` | delete the task, after a question |
 | `+` `-` | due one day later / earlier |
 | `D` | remove the due date |
-| `:board` then `Enter` | change the columns and the moves between them |
+| `:` | type a command, such as `:board`; see below |
+| `?` | show all keys and commands |
 | `r` | reload |
 | `q` or Ctrl-C | quit |
 
-### Due dates
+### Commands
 
-These commands and the keys above work on the selected task and while reading one:
+Press `:` to type a command. The commands that fit what you typed are listed above it. `Tab` and
+`Shift+Tab` put the next or previous one on the line, `Enter` runs exactly what is on the line, and
+`Esc` cancels.
+
+```
+   +1d          15 Jan → 16 Jan
+ > +1w          15 Jan → 22 Jan
+   +1m          15 Jan → 15 Feb
+   2026-12-28   today
+ :set due_date +1w█
+```
 
 | Command | Action |
 |---|---|
-| `:set due_date 2027-01-15` | set that date |
+| `:board` | change the columns and the moves between them; only on the board |
+| `:set due_date 2027-01-15` | set that due date |
 | `:set due_date +1d` | move it; `-1d`, `+2w` and `+1m` work too |
-| `:remove due_date` | remove it |
+| `:remove due_date` | remove the due date |
+| `:q` | quit, or go back to the board while reading a task |
 
+### Due dates
+
+The due date commands and the keys `+`, `-` and `D` work on the selected task and while reading one.
 `+1d` and the like count from the due date, or from today if there is none. Dates have no time of day,
 and today is your computer's date.
 

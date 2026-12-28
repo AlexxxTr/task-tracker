@@ -58,6 +58,9 @@ fn SetupScreen.set_message(mut s: SetupScreen, text: str) {
     s.d_pressed = false
 }
 
+/// Whether keys are commands of the setup, not text or the answer to a question.
+fn SetupScreen.takes_keys(s: SetupScreen) -> bool { s.mode == .Browse }
+
 fn SetupScreen.on_key(mut s: SetupScreen, ev: terminal.Event) -> SetupAction {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if board_is_ctrl_c(ev) { return setup_ctrl_c_key(mut s, ev) }
@@ -484,14 +487,14 @@ priv fn setup_key_rows(mode: SetupMode, width: u64, max_rows: u64) -> Vec<str> {
     if mode == .Discarding { return setup_wrap_keys(["y discard", "n keep editing"], width, max_rows) }
 
     let first = "j/k select  Tab switch side  Space toggle  o add  r rename"
-    if width >= first.len() && max_rows >= 2 { return [first, "J/K reorder  dd remove  s save  q back"] }
+    if width >= first.len() && max_rows >= 2 { return [first, "J/K reorder  dd remove  s save  q back  ? help"] }
     let by_place: Vec<str> = [
-        "j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back",
+        "j/k select", "Tab switch side", "Space toggle", "o add", "r rename", "J/K reorder", "dd remove", "s save", "q back", "? help",
     ]
     let all = setup_wrap_keys(by_place, width, by_place.len())
     if all.len() <= max_rows { return all }
     let by_need: Vec<str> = [
-        "s save", "q back", "Tab switch side", "Space toggle", "o add", "r rename", "dd remove", "J/K reorder", "j/k select",
+        "s save", "q back", "? help", "Tab switch side", "Space toggle", "o add", "r rename", "dd remove", "J/K reorder", "j/k select",
     ]
     setup_wrap_keys(by_need, width, max_rows)
 }

@@ -95,7 +95,7 @@ from the start, and the board must show it, although the local store rarely caus
  │ title and text    │ │                       │
  ╰───────────────────╯ │                       │
  ↓ 1 more              │                       │
- API :8080                                       h/l j/k H/L o e Enter
+ API :8080                               h/l j/k H/L o e Enter  ? help
 ```
 
 - A card has the summary and at most two lines of the description without its markdown markup, cut
@@ -119,6 +119,7 @@ from the start, and the board must show it, although the local store rarely caus
 | `+` `-` / `D` | move the due date a day / remove it; also in the task view |
 | `:set due_date` / `:remove due_date` | change / remove the due date; also in the task view |
 | `:board` | open board setup |
+| `?` | all keys and commands of the open screen: see 2026-12-28-command-help-design.md |
 | `r` | reload |
 | `q` | go back, or quit from the board |
 
@@ -139,7 +140,7 @@ Text from tasks is untrusted, so terminal control sequences are removed.
    4 Done
  Todo → Doing    Doing → Todo, Done    Review → Done    Done → Doing
  j/k select  Tab switch side  Space toggle  o add  r rename
- J/K reorder  dd remove  s save  q back
+ J/K reorder  dd remove  s save  q back  ? help
 ```
 
 - Works on a draft; nothing changes until `s`. Leaving with unsaved changes asks first.
