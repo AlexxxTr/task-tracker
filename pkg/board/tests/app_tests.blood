@@ -82,7 +82,7 @@ test "a new task is stored in the first column and selected" {
             let tasks = api.TrackerApi.list_tasks()?
             assert tasks.len() == 2
             assert tasks[1].summary == "Second" && tasks[1].description == "New text" && tasks[1].column == "todo"
-            assert app_shows(mut a, "> Second")
+            assert app_shows(mut a, "┃ Second")
             assert !std.sys.Fs.exists(file)?
         }
     }
@@ -105,7 +105,7 @@ test "an edit starts from the newest text and is stored" {
             a.finish_edit(edit, app_test_edited("Newest", file))
 
             assert api.TrackerApi.get_task(task.id)?.summary == "Newest"
-            assert app_shows(mut a, "> Newest")
+            assert app_shows(mut a, "┃ Newest")
             assert !std.sys.Fs.exists(file)?
         }
     }
@@ -154,7 +154,7 @@ test "a message after editing in the task view shows there until the next key, a
             a.finish_edit(edit, app_test_edited("New", app_edited_file(dir, "edit.md")?))
             assert app_drawn(mut a).row(0) == " New" && !app_shows(mut a, "Nothing changed.")
             app_type(mut a, "q")
-            assert app_shows(mut a, "> New") && !app_shows(mut a, "Nothing changed.")
+            assert app_shows(mut a, "┃ New") && !app_shows(mut a, "Nothing changed.")
         }
     }
 }
@@ -272,7 +272,7 @@ test "a task moves and stays selected, and can be deleted" {
             let a = App.open("")
             assert app_type(mut a, "L") == .Redraw
             assert api.TrackerApi.get_task(task.id)?.column == "doing"
-            assert app_shows(mut a, "Doing (1)") && app_shows(mut a, "> Walk")
+            assert app_shows(mut a, "Doing (1)") && app_shows(mut a, "┃ Walk")
 
             assert app_type(mut a, "ddy") == .Redraw
             assert (try api.TrackerApi.get_task(task.id)) is .Err(.NotFound)
@@ -658,7 +658,7 @@ test "another connection's change appears and the selection stays" {
             let _ = api.TrackerApi.create_task(app_test_draft("Third"))?
             assert !app_shows(mut a, "Third")
             assert a.on_message(.Changed) == .Redraw
-            assert app_shows(mut a, "Third") && !app_shows(mut a, "First") && app_shows(mut a, "> Second")
+            assert app_shows(mut a, "Third") && !app_shows(mut a, "First") && app_shows(mut a, "┃ Second")
         }
     }
 }
@@ -717,7 +717,7 @@ test "r reloads" {
             let a = App.open("")
             let _ = api.TrackerApi.create_task(app_test_draft("New"))?
             assert app_type(mut a, "r") == .Redraw
-            assert app_shows(mut a, "> New")
+            assert app_shows(mut a, "┃ New")
         }
     }
 }

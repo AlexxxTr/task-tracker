@@ -212,7 +212,7 @@ presses C-c
 finish_editor $'Write the report\n\nWith **numbers**.\n'
 
 step "a task written in the editor is on the board and in the API"
-sees "> Write the report"
+sees "┃ Write the report"
 sees "Todo (1)"
 api GET /tasks
 contains '"summary":"Write the report"'
@@ -241,7 +241,7 @@ finish_editor $'Write the report\n\nWith **more** numbers.\n'
 sees "With more numbers."
 sees "j/k scroll"
 types q
-sees "> Write the report"
+sees "┃ Write the report"
 off_screen "Nothing changed." || fail "the board repeats an old message"
 
 step "a task added through the API is on the board within 3 seconds"
@@ -314,7 +314,7 @@ second_kept=$edited_file
 types o
 opens_editor
 finish_editor $'Unrelated\n'
-sees "> Unrelated"
+sees "┃ Unrelated"
 
 step "q ends the tracker, frees the port and restores the terminal"
 types q

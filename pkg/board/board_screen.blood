@@ -1,7 +1,7 @@
 namespace board
 
-/// Narrowest column that still shows a few words of a summary.
-priv const BOARD_MIN_COLUMN_WIDTH: u16 = 16
+/// Narrowest column, with the line after it, that still shows a few words on a card.
+priv const BOARD_MIN_COLUMN_WIDTH: u16 = 20
 priv const BOARD_KEY_HINTS: str = "h/l j/k H/L o e Enter"
 
 @derive(Eq, Show)
@@ -409,38 +409,109 @@ priv fn board_last_lines(text: str, width: u16, height: u16, method: ui.tokens.W
 
 priv fn board_draw_columns<Msg>(s: BoardScreen, width: u16, height: u16, mut v: tui.View<Msg>) {
     let total = s.board.columns.len()
-    let shown = std.num.min(std.num.max(width / BOARD_MIN_COLUMN_WIDTH, 1).to_u64(), std.num.max(total, 1))
+    if total == 0 {
+        v.row(width: .Fixed(width), height: .Fixed(height)) { _ => }
+        return
+    }
+    // The last column has no line after it.
+    let shown = std.num.clamp((width.to_u64() + 1) / BOARD_MIN_COLUMN_WIDTH.to_u64(), 1, total)
     let first = board_window_start(s.column, shown, total)
-    let column_width = width / shown.to_u16()
+    let for_columns = width - (shown - 1).to_u16()
+    let column_width = for_columns / shown.to_u16()
+    let spare = (for_columns % shown.to_u16()).to_u64()
+    let has_cards = column_width >= CARD_MIN_COLUMN_WIDTH && height >= CARD_MIN_ROWS + 2
     v.row(width: .Fixed(width), height: .Fixed(height)) { mut v =>
-        for i in first..std.num.min(first + shown, total) { board_draw_column(s, i, column_width, height, mut v) }
+        for i in 0..shown {
+            if i > 0 { board_draw_line_between(has_cards, height, mut v) }
+            let place = BoardPlace {
+                column: first + i,
+                width: if i < spare { column_width + 1 } else { column_width },
+                height,
+                more_left: i == 0 && first > 0,
+                more_right: i + 1 == shown && first + shown < total,
+            }
+            if has_cards { board_draw_cards(s, place, mut v) } else { board_draw_list(s, place, mut v) }
+        }
     }
 }
 
-priv fn board_draw_column<Msg>(s: BoardScreen, column: u64, width: u16, height: u16, mut v: tui.View<Msg>) {
+/// Where a column is drawn, and whether there are more columns beside it.
+@derive(Copy)
+priv struct BoardPlace {
+    column: u64,
+    width: u16,
+    height: u16,
+    more_left: bool,
+    more_right: bool,
+}
+
+/// The line between two columns. It crosses the one under the names if there are cards.
+priv fn board_draw_line_between<Msg>(has_cards: bool, height: u16, mut v: tui.View<Msg>) {
+    let ink = v.theme().faint.foreground
+    v.col(width: .Fixed(1), height: .Fixed(height)) { mut v =>
+        for row in 0..height { board_draw_text(if has_cards && row == 1 { "┼" } else { "│" }, 1, .{ foreground: ink }, mut v) }
+    }
+}
+
+/// The name and the number of tasks, with an arrow on each side that has more columns.
+priv fn board_draw_name<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View<Msg>) {
     let theme = v.theme()
-    let is_selected = column == s.column
-    let tasks = board_column_tasks(s, column)
-    let indent = board_indent(width)
-    let text_width = width - indent
-    let has_header = height > 1
-    let rows = (if has_header { height - 1 } else { height }).to_u64()
+    let has_arrows = place.width >= CARD_MIN_COLUMN_WIDTH
+    let left = if has_arrows && place.more_left { "← " } else { " ".repeat(board_indent(place.width).to_u64()) }
+    let left_width: u16 = if has_arrows && place.more_left { 2 } else { board_indent(place.width) }
+    let right_width: u16 = if has_arrows && place.more_right { 1 } else { 0 }
+    let width = place.width - left_width - right_width
+
+    let count = " (${board_column_tasks(s, place.column).len()})"
+    let name_width = width.to_u64().saturating_sub(count.len() + 1)
+    let name = ui.tokens.fit_with(board_line(s.board.columns[place.column].name), name_width, .Right, v.width_method)
+    let is_selected = place.column == s.column
+    let ink = if is_selected { theme.accent } else { theme.quiet }
+    v.row(width: .Fixed(place.width), height: .Fixed(1)) { mut v =>
+        board_draw_text(left, left_width, .{ foreground: theme.quiet.foreground }, mut v)
+        board_draw_text("$name$count", width, .{ foreground: ink.foreground, bold: is_selected }, mut v)
+        board_draw_text("→", right_width, .{ foreground: theme.quiet.foreground }, mut v)
+    }
+}
+
+/// A column with a card for each task that fits.
+priv fn board_draw_cards<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View<Msg>) {
+    let ink = v.theme().faint.foreground
+    let is_selected = place.column == s.column
+    let rows = place.height - 2
+    let window = card_window(
+        s.tasks, board_column_tasks(s, place.column), if is_selected { s.row } else { 0 }, is_selected,
+        rows.to_u64(), place.width - CARD_SIDES, v.width_method,
+    )
+    v.col(width: .Fixed(place.width), height: .Fixed(place.height)) { mut v =>
+        board_draw_name(s, place, mut v)
+        board_draw_text("─".repeat(place.width.to_u64()), place.width, .{ foreground: ink }, mut v)
+        v.col(width: .Fixed(place.width), height: .Fixed(rows), padding: .{ left: 1, right: 1 }) { mut v =>
+            card_draw_window(window, place.width - 2, mut v)
+        }
+    }
+}
+
+/// A column with one line for each task, for when there is no room for cards.
+priv fn board_draw_list<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View<Msg>) {
+    let is_selected = place.column == s.column
+    let tasks = board_column_tasks(s, place.column)
+    let indent = board_indent(place.width)
+    let text_width = place.width - indent
+    let has_header = place.height > 1
+    let rows = (if has_header { place.height - 1 } else { place.height }).to_u64()
     let first = if is_selected { board_window_start(s.row, rows, tasks.len()) } else { 0 }
 
-    v.col(width: .Fixed(width), height: .Fixed(height), padding: .{ left: indent.to_u8() }) { mut v =>
-        if has_header {
-            let count = " (${tasks.len()})"
-            let name_width = text_width.to_u64().saturating_sub(count.len() + 1)
-            let name = ui.tokens.fit_with(board_line(s.board.columns[column].name), name_width, .Right, v.width_method)
-            let ink = if is_selected { theme.accent } else { theme.quiet }
-            board_draw_text("$name$count", text_width, .{ foreground: ink.foreground, bold: is_selected }, mut v)
-        }
-        for row in first..std.num.min(first + rows, tasks.len()) {
-            let summary = board_line(s.tasks[tasks[row]].summary)
-            if is_selected {
-                board_draw_choice(summary, row == s.row, text_width, mut v)
-            } else {
-                board_draw_text(summary, board_before_gap(text_width), .{}, mut v)
+    v.col(width: .Fixed(place.width), height: .Fixed(place.height)) { mut v =>
+        if has_header { board_draw_name(s, place, mut v) }
+        v.col(width: .Fixed(place.width), height: .Fixed(rows.to_u16()), padding: .{ left: indent.to_u8() }) { mut v =>
+            for row in first..std.num.min(first + rows, tasks.len()) {
+                let summary = board_line(s.tasks[tasks[row]].summary)
+                if is_selected {
+                    board_draw_choice(summary, row == s.row, text_width, mut v)
+                } else {
+                    board_draw_text(summary, board_before_gap(text_width), .{}, mut v)
+                }
             }
         }
     }

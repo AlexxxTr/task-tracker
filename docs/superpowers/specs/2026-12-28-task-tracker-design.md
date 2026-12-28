@@ -82,11 +82,30 @@ from the start, and the board must show it, although the local store rarely caus
 ## Board
 
 ```
- Todo (2)        Doing (1)       Done (1)
- > Fix login     Write docs      Set up repo
-   Add search
- API :8080                               h/l j/k H/L o e Enter
+ Todo (3)              │ Doing (1)             │ Done (1)
+───────────────────────┼───────────────────────┼───────────────────────
+ ┏━━━━━━━━━━━━━━━━━━━┓ │ ╭───────────────────╮ │ ╭───────────────────╮
+ ┃ Fix login bug     ┃ │ │ Write docs        │ │ │ Set up repo       │
+ ┃ Users get logged  ┃ │ │ Cover the keys    │ │ ╰───────────────────╯
+ ┃ out after an hou… ┃ │ │ and the API       │ │
+ ┗━━━━━━━━━━━━━━━━━━━┛ │ ╰───────────────────╯ │
+ ╭───────────────────╮ │                       │
+ │ Add search        │ │                       │
+ │ Find tasks by     │ │                       │
+ │ title and text    │ │                       │
+ ╰───────────────────╯ │                       │
+ ↓ 1 more              │                       │
+ API :8080                                       h/l j/k H/L o e Enter
 ```
+
+- A card has the summary and at most two lines of the description without its markdown markup, cut
+  with `…`. Only the first 1000 bytes of a description are read for it, so markup that
+  closes later, such as a link defined at the end, shows as written.
+- The selected card has a thick outline in the accent colour, so it also stands out without colour.
+- `↑ N more` and `↓ N more` count the tasks that don't fit; the list follows the selection.
+- 80 cells show four columns. `←` and `→` beside the names say that there are more.
+- Without room for the tallest card (fewer than 9 rows for the board, or 12 cells for a column),
+  each task is one line and `>` marks the selected one.
 
 | Key | Action |
 |---|---|

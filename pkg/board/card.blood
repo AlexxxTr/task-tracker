@@ -1,0 +1,198 @@
+namespace board
+
+/// Rows of description on a card.
+priv const CARD_TEXT_ROWS: u64 = 2
+/// Bytes of a description that a card reads. Cards are laid out again on every draw.
+priv const CARD_SOURCE_BYTES: u64 = 1000
+/// Cells around the text of a card: a gap, the outline and a space, on both sides.
+priv const CARD_SIDES: u16 = 6
+/// Narrowest column that shows cards.
+priv const CARD_MIN_COLUMN_WIDTH: u16 = 12
+/// The tallest card, with a line above and below it that counts the hidden tasks.
+priv const CARD_MIN_ROWS: u16 = 7
+
+/// A task as drawn on the board, cut to the width of its column.
+priv struct Card {
+    summary: str,
+    text: Vec<str>,
+    is_selected: bool,
+}
+
+priv fn Card.height(c: Card) -> u64 { 3 + c.text.len() }
+
+priv fn card_of(task: core.Task, is_selected: bool, text_width: u16, method: ui.tokens.WidthMethod) -> Card {
+    Card { summary: board_line(task.summary), text: card_text(task.description, text_width.to_u64(), method), is_selected }
+}
+
+/// The cards around the selected one that fit in a column.
+priv struct CardWindow {
+    above: Vec<Card>, // nearest to the selected one first
+    below: Vec<Card>, // starts with the selected one
+    hidden_above: u64,
+    hidden_below: u64,
+}
+
+/// Adds cards on both sides of `selected` in turn until neither fits. `tasks` are indices into
+/// `all`. Only the cards that are shown, and the next one on each side, are laid out.
+priv fn card_window(all: Vec<core.Task>, tasks: Vec<u64>, selected: u64, is_selected: bool, rows: u64, text_width: u16, method: ui.tokens.WidthMethod) -> CardWindow {
+    let window = CardWindow { above: [], below: [], hidden_above: 0, hidden_below: 0 }
+    if tasks.is_empty() { return window }
+    let first = selected
+    let end = selected + 1
+    window.below.push(card_of(all[tasks[selected]], is_selected, text_width, method))
+    let used = window.below[0].height()
+    let more_above = first > 0
+    let more_below = end < tasks.len()
+    while more_above || more_below {
+        if more_below {
+            let card = card_of(all[tasks[end]], false, text_width, method)
+            let height = used + card.height()
+            more_below = height + card_arrow_rows(first, end + 1, tasks.len()) <= rows
+            if more_below {
+                used = height
+                end += 1
+                window.below.push(move card)
+                more_below = end < tasks.len()
+            }
+        }
+        if more_above {
+            let card = card_of(all[tasks[first - 1]], false, text_width, method)
+            let height = used + card.height()
+            more_above = height + card_arrow_rows(first - 1, end, tasks.len()) <= rows
+            if more_above {
+                used = height
+                first -= 1
+                window.above.push(move card)
+                more_above = first > 0
+            }
+        }
+    }
+    window.hidden_above = first
+    window.hidden_below = tasks.len() - end
+    window
+}
+
+/// The rows that count the tasks hidden before `first` and from `end`.
+priv fn card_arrow_rows(first: u64, end: u64, total: u64) -> u64 {
+    (if first > 0 { 1u64 } else { 0 }) + (if end < total { 1u64 } else { 0 })
+}
+
+priv fn card_draw_window<Msg>(window: CardWindow, width: u16, mut v: tui.View<Msg>) {
+    card_draw_hidden("↑", window.hidden_above, width, mut v)
+    for i in 0..window.above.len() { card_draw(window.above[window.above.len() - 1 - i], width, mut v) }
+    for card in window.below { card_draw(card, width, mut v) }
+    card_draw_hidden("↓", window.hidden_below, width, mut v)
+}
+
+priv fn card_draw_hidden<Msg>(arrow: str, count: u64, width: u16, mut v: tui.View<Msg>) {
+    let ink = v.theme().quiet.foreground
+    if count > 0 { board_draw_text("$arrow $count more", width, .{ foreground: ink }, mut v) }
+}
+
+priv fn card_draw<Msg>(card: Card, width: u16, mut v: tui.View<Msg>) {
+    let theme = v.theme()
+    let text_width = width - 4
+    v.col(
+        width: .Fixed(width), height: .Fixed(card.height().to_u16()), padding: .{ left: 1, right: 1 },
+        border: if card.is_selected { .Thick } else { .Rounded },
+        border_color: if card.is_selected { theme.accent.foreground } else { theme.faint.foreground },
+    ) { mut v =>
+        board_draw_text(card.summary, text_width, .{ bold: true }, mut v)
+        for line in card.text { board_draw_text(line, text_width, .{ foreground: theme.quiet.foreground }, mut v) }
+    }
+}
+
+/// The start of a markdown text without its markup, in at most `CARD_TEXT_ROWS` lines of `width`
+/// cells. The last one ends in `…` if there is more.
+priv fn card_text(source: str, width: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let is_cut = source.len() > CARD_SOURCE_BYTES
+    let start = if is_cut { source[0..source.floor_char_boundary(CARD_SOURCE_BYTES)] } else { source }
+    let blocks = card_blocks(start)
+    if is_cut { blocks.push("…") }
+    let lines: Vec<str> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let at = 0u64
+        while at < block.len() {
+            if lines.len() + 1 == CARD_TEXT_ROWS {
+                let rest = block[at..block.len()].clone()
+                if i + 1 < blocks.len() { rest.push("…") }
+                lines.push(ui.tokens.fit_with(rest, width, .Right, method))
+                return lines
+            }
+            let line = ui.tokens.wrap_break_with(block, at, block.len(), width, method)
+            lines.push(block[at..line.end].clone())
+            at = line.next
+        }
+    }
+    lines
+}
+
+/// The text of each paragraph, heading, list item, table row and line of code, without empty ones.
+priv fn card_blocks(source: str) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let marker = ""
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for event in batch.events {
+            match event {
+                .Item { kind, task, .. } => marker = md_marker(kind, task),
+                // An item without text must not pass its marker on.
+                .EndItem | .EndList { .. } => marker = "",
+                .Heading { text, .. } | .Para { text, .. } => {
+                    let line = std.mem.take(mut marker)
+                    inlines.parse(text.slice(batch.text)) { inline => card_push_inline(mut line, inline) }
+                    card_push_block(mut blocks, line)
+                }
+                .Code { text, .. } | .Raw { text } => {
+                    for line in std.text.from_utf8_lossy(text.slice(batch.text)).lines() {
+                        card_push_block(mut blocks, "${std.mem.take(mut marker)}$line")
+                    }
+                }
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let header = ""
+                    for column in batch.columns[layout.start..layout.end] {
+                        if !header.is_empty() { header.push(" ") }
+                        inlines.parse_cell(column.cell.slice(table)) { inline => card_push_inline(mut header, inline) }
+                    }
+                    card_push_block(mut blocks, "${std.mem.take(mut marker)}$header")
+                    card_push_rows(mut blocks, table[layout.body..table.len], mut inlines)
+                }
+                _ => {},
+            }
+        }
+    }
+    blocks
+}
+
+priv fn card_push_rows(mut blocks: Vec<str>, rows: [u8], mut inlines: md.Inlines) {
+    let spans: Vec<md.Span> = []
+    let at: u64 = 0
+    while at < rows.len {
+        let end = std.bytes.find_byte(rows, at, rows.len, '\n')
+        let row = rows[at..end]
+        md.split_table_row(row, mut spans)
+        let line = ""
+        for span in spans {
+            if !line.is_empty() { line.push(" ") }
+            inlines.parse_cell(span.slice(row)) { inline => card_push_inline(mut line, inline) }
+        }
+        card_push_block(mut blocks, line)
+        at = end + 1
+    }
+}
+
+/// Adds the visible text. The address of a link or image is left out.
+priv fn card_push_inline(mut line: str, inline: md.Inline) {
+    match inline {
+        .Text { text } | .Html { text } | .Code { text } | .Autolink { text, .. } => line.push(std.text.from_utf8_lossy(text)),
+        .Break { .. } => line.push(" "),
+        _ => {},
+    }
+}
+
+/// Everything from the description goes through here, after the entities in it are decoded.
+priv fn card_push_block(mut blocks: Vec<str>, text: str) {
+    let line = board_line(text)
+    if !line.trim().is_empty() { blocks.push(line.trim().clone()) }
+}

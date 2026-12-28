@@ -63,14 +63,132 @@ priv fn board_test_text(s: BoardScreen) -> str { board_test_app(s, 80, 24).text(
 
 priv fn board_test_footer(s: BoardScreen) -> str { board_test_app(s, 80, 24).row(23) }
 
-test "the board shows columns, counts, the selection, status and key hints" {
-    let app = board_test_app(board_test_screen(), 80, 24)
-    assert app.row(0) == " Todo (2)                  Doing (1)                 Done (1)"
-    assert app.row(1) == " > Fix login               Write docs                Set up repo"
-    assert app.row(2) == "   Add search"
-    assert app.row(3) == ""
-    assert app.row(23) == " API :8080                                                h/l j/k H/L o e Enter"
+/// A task in the first column.
+priv fn board_test_described(id: u64, summary: str, description: str) -> core.Task {
+    core.Task { description: description.clone(), ..board_test_task(id, "todo", summary) }
+}
+
+/// The rows that a single wide-enough column shows for one task with this description.
+priv fn board_test_card(description: str) -> Vec<str> {
+    let columns: Vec<core.Column> = [core.Column { id: "todo", name: "Todo", next: [] }]
+    let s = BoardScreen.new(core.Board { version: 1, columns }, [board_test_described(1, "Title", description)])
+    let app = board_test_app(s, 26, 12)
+    let rows: Vec<str> = []
+    for i in 3u64..11 {
+        let row = app.row(i)
+        if row.starts_with(" ┗") { break }
+        rows.push(row.replace("┃", "").trim())
+    }
+    rows
+}
+
+priv fn board_test_card_board() -> BoardScreen {
+    let tasks: Vec<core.Task> = [
+        board_test_described(1, "Fix login bug", "Users get **logged out** after an hour, even while typing."),
+        board_test_described(2, "Add search", "Find tasks by title and text"),
+        board_test_described(3, "Dark mode", ""),
+        core.Task { description: "Cover the keys\n\nand the API", ..board_test_task(4, "doing", "Write docs") },
+        board_test_task(5, "done", "Set up repo"),
+    ]
+    BoardScreen.new(core.default_board(), tasks)
+}
+
+test "tasks are cards, with a thick outline around the selected one" {
+    let app = board_test_app(board_test_card_board(), 71, 14)
+    let expected = [
+        " Todo (3)              │ Doing (1)             │ Done (1)",
+        "───────────────────────┼───────────────────────┼───────────────────────",
+        " ┏━━━━━━━━━━━━━━━━━━━┓ │ ╭───────────────────╮ │ ╭───────────────────╮",
+        " ┃ Fix login bug     ┃ │ │ Write docs        │ │ │ Set up repo       │",
+        " ┃ Users get logged  ┃ │ │ Cover the keys    │ │ ╰───────────────────╯",
+        " ┃ out after an hou… ┃ │ │ and the API       │ │",
+        " ┗━━━━━━━━━━━━━━━━━━━┛ │ ╰───────────────────╯ │",
+        " ╭───────────────────╮ │                       │",
+        " │ Add search        │ │                       │",
+        " │ Find tasks by     │ │                       │",
+        " │ title and text    │ │                       │",
+        " ╰───────────────────╯ │                       │",
+        " ↓ 1 more              │                       │",
+    ]
+    for i in 0u64..13 { assert app.row(i) == expected[i] }
+    assert app.row(13) == " API :8080                                       h/l j/k H/L o e Enter"
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "the outline follows the selection, and arrows count the hidden tasks" {
+    let s = board_test_card_board()
+    board_test_type(mut s, "G")
+    let app = board_test_app(s, 71, 14)
+    assert app.row(2).starts_with(" ↑ 1 more ")
+    assert app.row(4).starts_with(" │ Add search ")
+    assert app.row(9).starts_with(" ┃ Dark mode ")
+    assert !app.contains("Fix login") && !app.contains("↓")
+    board_test_type(mut s, "l")
+    app = board_test_app(s, 71, 14)
+    assert app.row(3).starts_with(" │ Fix login bug     │ │ ┃ Write docs ")
+}
+
+test "only the selected card's outline has the colour of the selected column's name" {
+    let app = board_test_app(board_test_card_board(), 71, 14)
+    let accent = terminal.cell_style(app.rt.grid, 1, 0).fg
+    assert terminal.cell_style(app.rt.grid, 25, 0).fg != accent
+    assert terminal.cell_style(app.rt.grid, 1, 2).fg == accent
+    assert terminal.cell_style(app.rt.grid, 1, 7).fg != accent
+    assert terminal.cell_style(app.rt.grid, 25, 2).fg != accent
+}
+
+test "without room for a card, tasks are one line each" {
+    let app = board_test_app(board_test_card_board(), 71, 9)
+    assert app.row(0) == " Todo (3)              │ Doing (1)             │ Done (1)"
+    assert app.row(1) == " > Fix login bug       │ Write docs            │ Set up repo"
+    assert app.row(3) == "   Dark mode           │                       │"
+    app = board_test_app(board_test_card_board(), 71, 10)
+    assert app.row(3).starts_with(" ┃ Fix login bug ")
+    app = board_test_app(board_test_card_board(), 11, 20)
+    assert app.row(1) == " > Fix lo…"
+}
+
+test "80 cells show four columns, and arrows say where there are more" {
+    let s = BoardScreen.new(board_test_columns("abcde"), [])
+    assert board_test_app(s, 80, 24).row(0) == " a (0)              │ b (0)             │ c (0)             │ d (0)            →"
+    board_test_type(mut s, "llll")
+    assert board_test_app(s, 80, 24).row(0) == "← b (0)             │ c (0)             │ d (0)             │ e (0)"
+    s = BoardScreen.new(board_test_columns("abcd"), [])
+    let row = board_test_app(s, 80, 24).row(0)
+    assert !row.contains("←") && !row.contains("→")
+}
+
+test "a card shows its description as plain text on at most two lines" {
+    // A card in a column of 26 cells has 20 for text.
+    let cases: Vec<(str, Vec<str>)> = [
+        ("", ["Title"]),
+        (" \n\n", ["Title"]),
+        ("Short", ["Title", "Short"]),
+        ("One\n\n\nTwo", ["Title", "One", "Two"]),
+        ("One\n\nTwo\n\nThree", ["Title", "One", "Two…"]),
+        ("One\n\nExactly twenty cells\n\nMore", ["Title", "One", "Exactly twenty cell…"]),
+        ("# Head\n\nSome *soft* `code`", ["Title", "Head", "Some soft code"]),
+        ("---\n\n> Quoted", ["Title", "Quoted"]),
+        ("[docs](https://example.com/a) ok", ["Title", "docs ok"]),
+        ("- Milk\n- [ ] Eggs", ["Title", "• Milk", "[ ] Eggs"]),
+        ("```\nlet a = 1\n```", ["Title", "let a = 1"]),
+        ("- \n\nAfter", ["Title", "After"]),
+        ("1. ```\n   code\n   ```\n\nAfter", ["Title", "1. code", "After"]),
+        ("| Name | Age |\n|---|---|\n| Bo | 7 |", ["Title", "Name Age", "Bo 7"]),
+        ("a &#27;[2Jb\u{1b}[2Jc", ["Title", "a bc"]),
+        ("日本語日本語日本語日本語日本語日本語", ["Title", "日本語日本語日本語日", "本語日本語日本語"]),
+    ]
+    for (description, expected) in cases {
+        let rows = board_test_card(description)
+        assert std.text.join(rows, "\n") == std.text.join(expected, "\n")
+    }
+}
+
+test "a huge description is cut before it is parsed" {
+    let rows = board_test_card("${" \n".repeat(200_000)}Far away")
+    assert std.text.join(rows, "|") == "Title|…"
+    rows = board_test_card("é".repeat(300_000))
+    assert rows[2] == "${"é".repeat(19)}…"
 }
 
 test "j and k stop at the ends of the column" {
@@ -386,7 +504,7 @@ test "a long message wraps so its end stays readable" {
     s.set_message("The task changed meanwhile. Your text is kept in /tmp/tracker-a1b2c3/task.md")
     let app = board_test_app(s, 40, 8)
     assert app.contains("/tmp/tracker-a1b2c3/task.md")
-    assert app.row(5) == ""
+    assert app.row(5) == "                    │"
     assert app.contains("> Fix login")
     s.set_message(std.text.repeat("word ", 200))
     let crowded = board_test_app(s, 40, 8)
@@ -460,13 +578,13 @@ test "refresh selects the nearest task when the selected task's column is missin
     s.select_task(3)
     s.refresh(board_test_flow_without("doing"), board_test_tasks())
     // Review took its place but is empty; Todo was next to it, Done was not.
-    assert board_test_app(s, 80, 24).contains("> Fix login")
+    assert board_test_app(s, 80, 24).contains("┃ Fix login")
     assert board_test_type(mut s, "e") == .EditTask(1)
 
     s = BoardScreen.new(board_test_wide_flow(), board_test_tasks())
     s.select_task(4)
     s.refresh(board_test_flow_without("done"), board_test_tasks())
-    assert board_test_app(s, 80, 24).contains("> Write docs")
+    assert board_test_app(s, 80, 24).contains("┃ Write docs")
     assert board_test_type(mut s, "e") == .EditTask(3)
 }
 
@@ -610,7 +728,7 @@ priv fn board_test_crowded() -> BoardScreen {
         columns.push(core.Column { id: "c$i", name: "Column $i", next })
     }
     let tasks: Vec<core.Task> = []
-    for i in 1..=200 { tasks.push(board_test_task(i, "c7", "Task $i")) }
+    for i in 1..=200 { tasks.push(core.Task { description: "word ".repeat(i % 12), ..board_test_task(i, "c7", "Task $i") }) }
     BoardScreen.new(core.Board { version: 1, columns }, tasks)
 }
 
@@ -620,7 +738,7 @@ test "the selection stays visible on a small screen" {
         s.select_task(id)
         let app = board_test_app(s, 20, 6)
         assert app.contains(shown)
-        assert app.row(0) == " Column 7 (200)"
+        assert app.row(0) == "← Column 7 (200)   →"
         assert app.row(5) == " API :8080"
         assert board_test_app(s, 1, 1).text() == ">"
     }
@@ -640,11 +758,11 @@ test "every size draws in every mode without losing the selection" {
         let s = board_test_crowded()
         s.select_task(150)
         board_test_type(mut s, keys)
-        for width in 1u16..=34 {
-            for height in 1u16..=9 {
+        for width in 1u16..=45 {
+            for height in 1u16..=20 {
                 app.resize(width, height)
                 app.draw { mut v => draw_board(s, "API :8080", width, height, mut v) }
-                if keys.is_empty() || height >= 4 { assert app.contains(">") }
+                if keys.is_empty() || height >= 4 { assert app.contains(">") || app.contains("┃") }
                 assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
             }
         }
@@ -681,9 +799,9 @@ test "wide characters, emoji and escape codes stay in their column" {
             [board_test_task(1, "todo", summary), board_test_task(2, "todo", "Second"), board_test_task(3, "doing", "Neighbour")],
         )
         let app = board_test_app(s, 80, 24)
-        assert app.row(1).ends_with(" Neighbour")
-        assert terminal.cell_text(app.rt.grid, 27, 1) == "N"
-        assert app.row(2) == "   Second"
+        assert app.row(3).ends_with("┃ │ │ Neighbour            │ │")
+        assert terminal.cell_text(app.rt.grid, 30, 3) == "N"
+        assert app.row(6).starts_with(" │ Second ")
         assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
         board_test_type(mut s, "dd")
         assert board_test_footer(s).ends_with("\"? y/n")
@@ -696,7 +814,7 @@ test "escape codes are removed from summaries, names, messages and the status" {
     let app = tui.TestApp.new<BoardTestMsg>(80, 24)
     app.draw { mut v => draw_board(s, "off\u{1b}[2J: used", 80, 24, mut v) }
     assert app.row(0) == " In box (1)"
-    assert app.row(1) == " > ab"
+    assert app.row(3).starts_with(" ┃ ab ")
     assert app.row(23).starts_with(" off: used ")
     s.set_message("bad\u{1b}[2J\nnews")
     assert board_test_footer(s) == " bad news"
