@@ -1,0 +1,66 @@
+namespace api
+
+/// Refuses requests that a web page could have caused: those whose `Host` or `Origin` isn't this
+/// computer. There is no login, so this is what keeps web pages away from the tasks.
+pub layer LocalOnly: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if has_local_host(req) && has_no_foreign_origin(req) {
+            http.App.handle(mut req)
+        } else {
+            error_response(403, "Only this computer may use this API")
+        }
+    }
+}
+
+priv fn has_local_host(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    let host = http.header(rx, req.head, "Host") ?? return false
+    is_local_authority(span_bytes(rx, host))
+}
+
+priv fn has_no_foreign_origin(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    let origin = http.header(rx, req.head, "Origin") ?? return true
+    is_local_origin(span_bytes(rx, origin))
+}
+
+priv fn span_bytes(rx: [u8], span: std.bytes.Span) -> [u8] from { rx } {
+    rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]
+}
+
+priv fn is_local_origin(origin: [u8]) -> bool {
+    for scheme in ["http://", "https://"] {
+        if starts_with_ignoring_case(origin, scheme) {
+            return is_local_authority(origin[scheme.len()..origin.len()])
+        }
+    }
+    false
+}
+
+/// Whether `authority` is exactly a local host with an optional port. Works on bytes, since cutting
+/// a `str` inside a character traps.
+priv fn is_local_authority(authority: [u8]) -> bool {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if starts_with_ignoring_case(authority, host) {
+            return is_empty_or_port(authority[host.len()..authority.len()])
+        }
+    }
+    false
+}
+
+priv fn starts_with_ignoring_case(text: [u8], prefix: str) -> bool {
+    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+}
+
+priv fn is_empty_or_port(rest: [u8]) -> bool {
+    if rest.is_empty() { return true }
+    if rest[0] != ':' || rest.len() < 2 || rest.len() > 6 { return false }
+    let port: u64 = 0
+    for digit in rest[1..rest.len()] {
+        if digit < '0' || digit > '9' { return false }
+        port = port * 10 + (digit - '0').to_u64()
+    }
+    port <= 65535
+}

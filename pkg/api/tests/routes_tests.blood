@@ -1,0 +1,215 @@
+namespace api
+
+priv const DRAFT: str = r#"{"summary":"Fix login","description":"Use *PKCE*"}"#
+priv const TASK: str = r#"{"id":1,"summary":"Fix login","description":"Use *PKCE*","column":"todo","version":1,"created_at":"2026-12-28T10:00:00Z","updated_at":"2026-12-28T10:00:00Z"}"#
+
+/// One valid request for each operation.
+priv fn every_request() -> Vec<http.TestReq> {
+    [
+        http.TestReq.get("/tasks"),
+        http.TestReq.get("/tasks/1"),
+        http.TestReq.post("/tasks").body_json(DRAFT),
+        http.TestReq.put("/tasks/1").body_json(r#"{"version":1,"summary":"a","description":"b"}"#),
+        http.TestReq.post("/tasks/1/move").body_json(r#"{"column":"doing"}"#),
+        http.TestReq.delete("/tasks/1"),
+        http.TestReq.get("/board"),
+        http.TestReq.put("/board").body_json(r#"{"version":1,"columns":[]}"#),
+    ]
+}
+
+/// Checks that every operation answers `error` with `status` and exactly `body`.
+priv fn check_refusal(move error: Error, status: u16, body: str) needs { std.test.Asserts } fails { std.Malformed } {
+    provide { RefusingTracker(move error), JsonErrors, LocalOnly } {
+        for request in every_request() {
+            let label = "${request.req_method()} ${request.req_target()}"
+            let answer = http.call_req(request)
+            std.test.assert_eq(label, answer.status, status)
+            std.test.assert_eq(label, answer.body_text()?, body)
+            std.test.assert_eq(label, answer.content_type() is .Some("application/json"), true)
+        }
+    }
+}
+
+test "the generated client reaches every operation" {
+    provide { FakeTracker, JsonErrors, LocalOnly, http.Call.Loopback } {
+        let client = TrackerApi.Http.Client { base: "http://localhost:8080" }
+        let made = client.create_task(core.TaskDraft { summary: "Fix login", description: "Soon" })?
+        assert client.list_tasks()? == [made.clone()]
+        assert client.get_task(made.id)? == made
+        let edited = client.edit_task(made.id, core.TaskEdit { version: 1, summary: "Fix logout", description: "Now" })?
+        assert (edited.summary, edited.description, edited.version) == ("Fix logout", "Now", 2)
+        assert client.move_task(made.id, core.MoveTo { column: "doing" })?.column == "doing"
+        client.delete_task(made.id)?
+        assert client.list_tasks()?.is_empty()
+        let board = client.get_board()?
+        assert board == core.default_board()
+        assert client.replace_board(core.BoardEdit { version: 1, columns: board.columns.clone() })?.version == 2
+    }
+}
+
+test "raw requests give each operation's status and JSON" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        let made = http.call_req(http.TestReq.post("/tasks").body_json(DRAFT))
+        assert (made.status, made.body_text()?) == (201, TASK)
+        let one = http.call_req(http.TestReq.get("/tasks/1"))
+        assert (one.status, one.body_text()?) == (200, TASK)
+        let all = http.call_req(http.TestReq.get("/tasks"))
+        assert (all.status, all.body_text()?) == (200, "[$TASK]")
+        let edit = r#"{"version":1,"summary":"Fix logout","description":""}"#
+        let edited = http.call_req(http.TestReq.put("/tasks/1").body_json(edit))
+        assert (edited.status, edited.json<core.Task>()?.summary) == (200, "Fix logout")
+        let moved = http.call_req(http.TestReq.post("/tasks/1/move").body_json(r#"{"column":"doing"}"#))
+        assert (moved.status, moved.json<core.Task>()?.column) == (200, "doing")
+        let gone = http.call_req(http.TestReq.delete("/tasks/1"))
+        assert (gone.status, gone.body_text()?) == (204, "")
+        let put = http.call_req(http.TestReq.put("/board").body_json(r#"{"version":1,"columns":[{"id":"a","name":"A","next":[]}]}"#))
+        assert (put.status, put.body_text()?) == (200, r#"{"version":2,"columns":[{"id":"a","name":"A","next":[]}]}"#)
+        let board = http.call_req(http.TestReq.get("/board"))
+        assert (board.status, board.body_text()?) == (200, put.body_text()?)
+    }
+}
+
+test "NotFound gives 404" {
+    check_refusal(Error.NotFound, 404, r#"{"error":"There is no such task"}"#)?
+}
+
+test "MoveRefused gives 409 with its reason" {
+    check_refusal(Error.MoveRefused { reason: "Todo can't move to \"Done\"" }, 409, r#"{"error":"Todo can't move to \"Done\""}"#)?
+}
+
+test "Conflict gives 409" {
+    check_refusal(Error.Conflict, 409, r#"{"error":"It changed meanwhile; read it again"}"#)?
+}
+
+test "ColumnInUse gives 409 and names the column" {
+    check_refusal(Error.ColumnInUse { name: "Doing" }, 409, r#"{"error":"Column Doing still has tasks"}"#)?
+}
+
+test "Invalid gives 422 with its reason" {
+    check_refusal(Error.Invalid { reason: "The summary can't be empty" }, 422, r#"{"error":"The summary can't be empty"}"#)?
+}
+
+test "Unavailable gives 503 with its reason" {
+    check_refusal(Error.Unavailable { reason: "The database is locked" }, 503, r#"{"error":"The database is locked"}"#)?
+}
+
+test "an Unavailable reason that holds a file path isn't sent" {
+    let error = Error.Unavailable { reason: "can't open /home/ada/tracker.db" }
+    check_refusal(move error, 503, r#"{"error":"The storage is unavailable"}"#)?
+}
+
+test "a bad request gives a 4xx with a JSON reason" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        for (request, status) in [
+            (http.TestReq.post("/tasks").body_json("{"), 422u16),
+            (http.TestReq.post("/tasks"), 422),
+            (http.TestReq.post("/tasks").body_bytes(b"\xff\xfe"), 422),
+            (http.TestReq.post("/tasks").body_json(r#"{"summary":"a"}"#), 422),
+            (http.TestReq.post("/tasks").body_json(r#"{"summary":1,"description":""}"#), 422),
+            (http.TestReq.put("/tasks/1").body_json(r#"{"version":-1,"summary":"a","description":""}"#), 422),
+            (http.TestReq.put("/tasks/1").body_json(r#"{"version":18446744073709551616,"summary":"a","description":""}"#), 422),
+            (http.TestReq.get("/tasks/one"), 404),
+            (http.TestReq.get("/tasks/-1"), 404),
+            (http.TestReq.get("/tasks/18446744073709551616"), 404),
+            (http.TestReq.delete("/tasks/%ff"), 400),
+            (http.TestReq.get("/nope"), 404),
+            (http.TestReq.patch("/board"), 405),
+        ] {
+            let label = "${request.req_method()} ${request.req_target()}"
+            let answer = http.call_req(request)
+            std.test.assert_eq(label, answer.status, status)
+            assert !answer.json<ErrorBody>()?.error.is_empty()
+        }
+    }
+}
+
+test "a reason belongs to its own request" {
+    provide { RefusingTracker(Error.Invalid { reason: "The summary can't be empty" }), JsonErrors, LocalOnly } {
+        assert http.call_req(http.TestReq.get("/board")).status == 422
+        assert http.call_req(http.TestReq.get("/nope")).json<ErrorBody>()?.error == "Not Found"
+    }
+}
+
+test "deeply nested JSON is refused" {
+    let body = r#"{"version":1,"columns":"#
+    for _ in 0..100000 { body.push("[") }
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        assert http.call_req(http.TestReq.put("/board").body_json(body)).status == 422
+    }
+}
+
+test "a missing field is named" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        let answer = http.call_req(http.TestReq.post("/tasks").body_json(r#"{"summary":"a"}"#))
+        assert answer.json<ErrorBody>()?.error.contains("description")
+    }
+}
+
+test "a wrong method still lists the allowed ones" {
+    provide { FakeTracker, JsonErrors, LocalOnly } {
+        let allow = http.call_req(http.TestReq.patch("/board")).header("Allow") ?? ""
+        assert allow.contains("GET") && allow.contains("PUT")
+    }
+}
+
+/// Sends one request to the server on `port` and returns everything it answers.
+priv fn ask(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, request)?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(peer, mut answer, 4096)? > 0 { }
+    answer.to_str()?
+}
+
+priv const GET_BOARD: str = "GET /board HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+/// The free port that a server used until its scope was cancelled.
+priv fn serve_until_cancelled() -> u16
+    needs { TrackerApi, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener)? }
+        defer std.tasks.Task.cancel(move server)
+        let answer = ask(port, GET_BOARD)?
+        assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+        assert answer.ends_with(std.json.encode(core.default_board()))
+        assert ask(port, GET_BOARD.replace("localhost", "evil.com"))?.starts_with("HTTP/1.1 403 ")
+    }
+    port
+}
+
+@timeout(ms: 20000)
+test "a served board is reachable until the scope is cancelled, then the port is free" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, FakeTracker,
+    } {
+        let port = serve_until_cancelled()?
+        std.sys.Net.close(http.listen(port)?)?
+    }
+}
+
+@timeout(ms: 20000)
+test "Ctrl-C and SIGTERM stop the server" {
+    for signal in [std.sys.Signal.Int, std.sys.Signal.Term] {
+        provide {
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+            std.tasks.Tasks = std.tasks.PoolTasks, FakeTracker,
+        } {
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let server = fork { serve_on_signals(listener)? }
+                let answer = ask(port, GET_BOARD) ?? "no answer"
+                std.sys.Signals.Test.inject(signal)
+                std.tasks.Task.join(move server)?
+                assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+            }
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
