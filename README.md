@@ -31,7 +31,7 @@ It is written in the Blood programming language, to explore what the language ca
 
 ## Build
 
-You need Blood 0.0.25. Only Linux has been tried. In this folder, run:
+You need Blood 0.0.27. Only Linux has been tried. In this folder, run:
 
 ```sh
 blood build

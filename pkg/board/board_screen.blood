@@ -571,7 +571,7 @@ priv fn board_draw_list<Msg>(s: BoardScreen, place: BoardPlace, mut v: tui.View<
 /// The due date at the end of a task's line, with a gap after it.
 priv fn board_draw_date<Msg>(s: BoardScreen, task: core.Task, mut v: tui.View<Msg>) {
     let .Some(date) = core.due_on(task) else { return }
-    let warning: Option<tui.Color> = if board_is_finished(s, task.column) { .None } else { due_color(due_days(task, s.today) ?? std.i64.MAX) }
+    let warning: Option<ui.tokens.PackedColor> = if board_is_finished(s, task.column) { .None } else { due_color(due_days(task, s.today) ?? std.i64.MAX) }
     let ink = warning ?? v.theme().quiet.foreground
     board_draw_text(due_short(date), BOARD_DATE_WIDTH - 1, .{ foreground: ink, align: .End }, mut v)
 }

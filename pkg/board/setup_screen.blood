@@ -431,7 +431,7 @@ priv fn setup_draw_moves<Msg>(s: SetupScreen, width: u16, header: u16, list: u16
 /// One list row, leaving a gap before whatever is to its right.
 priv fn setup_draw_row<Msg>(line: str, width: u16, selected: bool, side_active: bool, mut v: tui.View<Msg>) {
     let room = if width > 3 { width - 2 } else { width }
-    let background = if selected && side_active { v.theme.selected } else { tui.Color {} }
+    let background = if selected && side_active { v.theme.selected } else { ui.tokens.PackedColor.default() }
     // Too narrow for a name: the marker says more than an ellipsis.
     let shown = if width < 4 { line[0..1].clone() } else { line.clone() }
     v.text(shown, width: .fixed(room), height: .fixed(1), bold: selected && side_active, background: background)

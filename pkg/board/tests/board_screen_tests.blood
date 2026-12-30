@@ -207,7 +207,7 @@ test "the outline goes from orange to red as the due date comes closer" {
     assert board_test_due_colors(board_test_due("todo", "2027-01-01"), 0).0 == normal
     let (unselected, _) = board_test_due_colors(board_test_due("doing", "2026-12-28"), 1)
     assert unselected == seen[4]
-    assert due_color(3) == .Some(tui.Color.hex(0xf2a33a)) && due_color(0) == .Some(tui.Color.hex(0xf03a3a))
+    assert due_color(3) == .Some(ui.tokens.PackedColor.hex(0xf2a33a)) && due_color(0) == .Some(ui.tokens.PackedColor.hex(0xf03a3a))
 }
 
 test "a task in the last column shows its date without a warning" {

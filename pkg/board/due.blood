@@ -9,7 +9,7 @@ priv const DUE_NEAR_DAYS: i64 = 300
 @derive(std.Default)
 priv struct DueNote {
     text: str = "", // empty without a due date
-    color: Option<tui.Color> = .None,
+    color: Option<ui.tokens.PackedColor> = .None,
 }
 
 /// The days from `today` until `task` is due; negative when it is late.
@@ -19,9 +19,9 @@ priv fn due_days(task: core.Task, today: std.time.Date) -> Option<i64> {
 }
 
 /// Orange at first, red on the due date and after it.
-priv fn due_color(days: i64) -> Option<tui.Color> {
+priv fn due_color(days: i64) -> Option<ui.tokens.PackedColor> {
     if days > DUE_WARNING_DAYS { return .None }
-    .Some(tui.Color.hex(match days { 3 => 0xf2a33a, 2 => 0xf2803a, 1 => 0xef5f3a, _ => 0xf03a3a }))
+    .Some(ui.tokens.PackedColor.hex(match days { 3 => 0xf2a33a, 2 => 0xf2803a, 1 => 0xef5f3a, _ => 0xf03a3a }))
 }
 
 /// For a card. Without room for it in `width` cells, the word "Due" is left out. A finished task has
